@@ -25,6 +25,18 @@ const INITIAL_SETTINGS: AppSettings = {
   minimizeToTray: true,
 };
 
+function upsertTask(
+  prev: DownloadTask[],
+  incoming: DownloadTask,
+  overwriteExisting: boolean,
+): DownloadTask[] {
+  const exists = prev.some((t) => t.id === incoming.id);
+  if (!exists) return [incoming, ...prev];
+  return overwriteExisting
+    ? prev.map((t) => (t.id === incoming.id ? incoming : t))
+    : prev;
+}
+
 export function App() {
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
@@ -42,11 +54,7 @@ export function App() {
     let unlisten: (() => void) | undefined;
     void tauriApi.onDownloadProgress((updated) => {
       if (!active) return;
-      setTasks((prev) => {
-        const exists = prev.some((t) => t.id === updated.id);
-        if (!exists) return [updated, ...prev];
-        return prev.map((t) => (t.id === updated.id ? updated : t));
-      });
+      setTasks((prev) => upsertTask(prev, updated, true));
     }).then((fn) => {
       if (active) {
         unlisten = fn;
@@ -129,7 +137,7 @@ export function App() {
 
   async function handleAddDownload(req: AddDownloadRequest) {
     const created = await tauriApi.addDownload(req);
-    setTasks((prev) => [created, ...prev]);
+    setTasks((prev) => upsertTask(prev, created, false));
     setSelectedId(created.id);
   }
 
