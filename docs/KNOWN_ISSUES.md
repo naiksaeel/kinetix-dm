@@ -14,9 +14,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`)**
   - Added a `useEffect` syncing `saveDir`, `connections`, and clearing `error` whenever `open`, `defaultSaveDir`, or `defaultConnections` updates, and clamped submitted `connections` to `1..16`.
 
-- `[TODO]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
-  - `download_segment` currently checks `resp.status().is_success()` when `supports_ranges` is `true`. If a server ignores `Range` and responds with `200 OK`, all segment workers download from byte `0` and corrupt the `.part` file.
-  - **Fix:** Require `reqwest::StatusCode::PARTIAL_CONTENT` when `supports_ranges` is `true` (or fall back cleanly to single-stream from offset `0`).
+- `[DONE]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
+  - Added `validate_segment_response_status` so ranged segment requests require `HTTP 206 Partial Content` instead of accepting `200 OK`, preventing overlapping full-body writes across segments (with unit tests).
 
 - `[TODO]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
   - When `supports_ranges` is `false`, `resume_download` restarts the HTTP `GET` from byte `0` without resetting `task.downloaded_bytes` and `seg.downloaded_bytes`, causing progress to exceed `100%`.

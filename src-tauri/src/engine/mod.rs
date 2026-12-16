@@ -352,13 +352,7 @@ async fn download_segment(
         .await
         .map_err(|e| format!("Segment {} request failed: {e}", seg.index))?;
 
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Segment {} HTTP error {}",
-            seg.index,
-            resp.status()
-        ));
-    }
+    validate_segment_response_status(seg.index, resp.status(), supports_ranges)?;
 
     let mut stream = resp.bytes_stream();
     loop {
@@ -421,6 +415,47 @@ async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<(), S
         .map_err(|e| format!("Failed to finalize download file: {e}"))
 }
 
+fn validate_segment_response_status(
+    seg_index: usize,
+    status: reqwest::StatusCode,
+    supports_ranges: bool,
+) -> Result<(), String> {
+    if supports_ranges {
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!(
+                "Segment {seg_index} expected HTTP 206 Partial Content, got {status}"
+            ));
+        }
+        return Ok(());
+    }
+
+    if !status.is_success() {
+        return Err(format!("Segment {seg_index} HTTP error {status}"));
+    }
+
+    Ok(())
+}
+
 fn emit_task(app: &AppHandle, task: &DownloadTask) {
     let _ = app.emit(PROGRESS_EVENT, task);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_segment_response_status;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn ranged_segment_requires_partial_content() {
+        assert!(validate_segment_response_status(0, StatusCode::PARTIAL_CONTENT, true).is_ok());
+        assert!(validate_segment_response_status(0, StatusCode::OK, true).is_err());
+        assert!(validate_segment_response_status(0, StatusCode::NOT_FOUND, true).is_err());
+    }
+
+    #[test]
+    fn single_stream_accepts_success_statuses() {
+        assert!(validate_segment_response_status(0, StatusCode::OK, false).is_ok());
+        assert!(validate_segment_response_status(0, StatusCode::PARTIAL_CONTENT, false).is_ok());
+        assert!(validate_segment_response_status(0, StatusCode::INTERNAL_SERVER_ERROR, false).is_err());
+    }
 }
