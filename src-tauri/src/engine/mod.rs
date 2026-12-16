@@ -131,12 +131,35 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
         tokens.insert(id.clone(), cancel_tx);
     }
 
+    let check_info = {
+        let tasks = state.tasks.read().await;
+        let Some(task) = tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let has_progress = task.downloaded_bytes > 0
+            || task
+                .segments
+                .iter()
+                .any(|s| s.downloaded_bytes > 0 || s.status == DownloadStatus::Completed);
+        if supports_ranged_resume(task) && has_progress {
+            task.total_bytes
+                .map(|total| (part_file_path(&task.save_dir, &task.filename), total))
+        } else {
+            None
+        }
+    };
+
+    let part_valid = match check_info {
+        Some((part_path, total)) => is_part_file_valid_for_resume(&part_path, total).await,
+        None => true,
+    };
+
     let task_snapshot = {
         let mut tasks = state.tasks.write().await;
         let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        if !supports_ranged_resume(task) {
+        if !supports_ranged_resume(task) || !part_valid {
             reset_task_progress(task);
         }
         task.status = DownloadStatus::Downloading;
@@ -207,7 +230,7 @@ async fn execute_transfer(
         .map_err(|e| format!("Cannot create save directory: {e}"))?;
 
     let final_path = save_dir.join(&task.filename);
-    let part_path = PathBuf::from(format!("{}.part", final_path.display()));
+    let part_path = part_file_path(&task.save_dir, &task.filename);
 
     let mut open_opts = OpenOptions::new();
     open_opts.create(true).write(true).read(true);
@@ -721,6 +744,18 @@ async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<(), S
         .map_err(|e| format!("Failed to finalize download file: {e}"))
 }
 
+fn part_file_path(save_dir: &str, filename: &str) -> PathBuf {
+    let final_path = PathBuf::from(save_dir).join(filename);
+    PathBuf::from(format!("{}.part", final_path.display()))
+}
+
+async fn is_part_file_valid_for_resume(part_path: &Path, expected_total: u64) -> bool {
+    match tokio::fs::metadata(part_path).await {
+        Ok(meta) => meta.is_file() && meta.len() == expected_total,
+        Err(_) => false,
+    }
+}
+
 fn supports_ranged_resume(task: &DownloadTask) -> bool {
     task.supports_ranges && task.total_bytes.is_some()
 }
@@ -807,9 +842,9 @@ fn emit_task(app: &AppHandle, task: &DownloadTask) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segments, compute_retry_delay, is_retryable_status, mark_task_completed,
-        parse_retry_after_seconds, reset_task_progress, supports_ranged_resume,
-        validate_segment_response_status, ConnectionQueue,
+        build_segments, compute_retry_delay, is_part_file_valid_for_resume, is_retryable_status,
+        mark_task_completed, parse_retry_after_seconds, reset_task_progress,
+        supports_ranged_resume, validate_segment_response_status, ConnectionQueue,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
@@ -931,5 +966,33 @@ mod tests {
         assert_eq!(task.eta_seconds, None);
         assert_eq!(task.segments[0].downloaded_bytes, 0);
         assert_eq!(task.segments[0].status, DownloadStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn part_file_validation_detects_missing_or_mismatched_size() {
+        let mut temp_path = std::env::temp_dir();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        temp_path.push(format!("kinetixdm_test_{unique}.part"));
+
+        assert!(!is_part_file_valid_for_resume(&temp_path, 1024).await);
+
+        let file = tokio::fs::File::create(&temp_path).await.unwrap();
+        file.set_len(512).await.unwrap();
+        drop(file);
+        assert!(!is_part_file_valid_for_resume(&temp_path, 1024).await);
+
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp_path)
+            .await
+            .unwrap();
+        file.set_len(1024).await.unwrap();
+        drop(file);
+        assert!(is_part_file_valid_for_resume(&temp_path, 1024).await);
+
+        let _ = tokio::fs::remove_file(&temp_path).await;
     }
 }

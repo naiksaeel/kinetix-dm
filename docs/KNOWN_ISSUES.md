@@ -30,9 +30,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
   - Added `supports_ranged_resume` and `reset_task_progress` in `run_download` so non-range transfers reset `downloaded_bytes`, `speed_bps`, `eta_seconds`, and segment progress to `0` before restarting from byte `0`, and `execute_transfer` truncates `.part` when `downloaded_bytes == 0` (with unit test).
 
-- `[TODO]` **Verify `.part` file existence/size on resume (`src-tauri/src/engine/mod.rs`)**
-  - `execute_transfer` opens `.part` with `.create(true)` without checking if the file was deleted externally while paused, which leaves sparse zero-filled gaps for previously recorded `downloaded_bytes`.
-  - **Fix:** On resume, verify `.part` exists and matches expected size; otherwise reset progress and restart cleanly.
+- `[DONE]` **Verify `.part` file existence/size on resume (`src-tauri/src/engine/mod.rs`)**
+  - Added `part_file_path` and `is_part_file_valid_for_resume` in `run_download` so resuming a ranged download verifies the `.part` file exists with the expected pre-allocated length; if missing or mismatched, progress resets to `0` and restarts cleanly (with async unit test).
 
 - `[TODO]` **Sanitize inferred filenames, decode URLs, and avoid silent overwrites (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
   - `infer_filename` does not URL-decode (`%20`), strip Windows-invalid filename characters (`<>:"/\|?*`), guard against `..`, or parse `Content-Disposition`.
