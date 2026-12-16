@@ -33,9 +33,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Verify `.part` file existence/size on resume (`src-tauri/src/engine/mod.rs`)**
   - Added `part_file_path` and `is_part_file_valid_for_resume` in `run_download` so resuming a ranged download verifies the `.part` file exists with the expected pre-allocated length; if missing or mismatched, progress resets to `0` and restarts cleanly (with async unit test).
 
-- `[TODO]` **Sanitize inferred filenames, decode URLs, and avoid silent overwrites (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
-  - `infer_filename` does not URL-decode (`%20`), strip Windows-invalid filename characters (`<>:"/\|?*`), guard against `..`, or parse `Content-Disposition`.
-  - `finalize_part_file` deletes any existing file at `final_path` instead of auto-renaming (`file (1).ext`), and concurrent downloads with the same filename collide on the same `.part` file.
+- `[DONE]` **Sanitize inferred filenames, decode URLs, and avoid silent overwrites (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
+  - Added `Content-Disposition` (`filename*` / `filename`) extraction in `probe_url`, `percent_decode`, `sanitize_filename` (strips traversal segments, Windows-invalid characters `<>:"/\|?*`, trailing dots/spaces, and Windows reserved device names), and `allocate_unique_filename` + `next_available_file_path` so existing files and concurrent `.part` transfers auto-rename (`file (1).ext`) instead of overwriting or colliding (with unit tests).
 
 - `[TODO]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`)**
   - `SettingsModal.handleSubmit` closes the modal without `try/catch` or displaying save errors.

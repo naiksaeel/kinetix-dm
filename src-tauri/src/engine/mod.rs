@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER,
+};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
@@ -20,11 +22,18 @@ const REQUEST_PACE_MS: u64 = 100;
 pub struct ProbeResult {
     pub total_bytes: Option<u64>,
     pub supports_ranges: bool,
+    pub suggested_filename: Option<String>,
 }
 
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResult, String> {
+    let mut head_filename = None;
     if let Ok(resp) = client.head(url).send().await {
         if resp.status().is_success() {
+            head_filename = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_disposition_filename);
             let total_bytes = resp
                 .headers()
                 .get(CONTENT_LENGTH)
@@ -40,6 +49,7 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
                 return Ok(ProbeResult {
                     total_bytes,
                     supports_ranges,
+                    suggested_filename: head_filename,
                 });
             }
         }
@@ -52,6 +62,13 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
         .await
         .map_err(|e| format!("Failed to reach URL: {e}"))?;
 
+    let get_filename = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+        .or(head_filename);
+
     if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let total_bytes = resp
             .headers()
@@ -62,6 +79,7 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
         return Ok(ProbeResult {
             total_bytes,
             supports_ranges: true,
+            suggested_filename: get_filename,
         });
     }
 
@@ -78,6 +96,7 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
     Ok(ProbeResult {
         total_bytes,
         supports_ranges: false,
+        suggested_filename: get_filename,
     })
 }
 
@@ -195,7 +214,10 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
                 }
             } else {
                 match result {
-                    Ok(()) => mark_task_completed(task),
+                    Ok(final_name) => {
+                        task.filename = final_name;
+                        mark_task_completed(task);
+                    }
                     Err(err) => {
                         task.status = DownloadStatus::Error;
                         task.error_message = Some(err);
@@ -223,7 +245,7 @@ async fn execute_transfer(
     state: &Arc<AppState>,
     task: &DownloadTask,
     cancel_rx: watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let save_dir = PathBuf::from(&task.save_dir);
     tokio::fs::create_dir_all(&save_dir)
         .await
@@ -353,14 +375,19 @@ async fn execute_transfer(
     let _ = ticker_handle.await;
 
     if *cancel_rx.borrow() {
-        return Ok(());
+        return Ok(task.filename.clone());
     }
     if let Some(err) = first_error {
         return Err(err);
     }
 
     drop(shared_file);
-    finalize_part_file(&part_path, &final_path).await
+    let finalized = finalize_part_file(&part_path, &final_path).await?;
+    Ok(finalized
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| task.filename.clone()))
 }
 
 struct QueueState {
@@ -735,16 +762,151 @@ async fn attempt_segment_transfer(
     Ok(())
 }
 
-async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<(), String> {
-    if tokio::fs::try_exists(final_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(final_path).await;
-    }
-    tokio::fs::rename(part_path, final_path)
+async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<PathBuf, String> {
+    let target = next_available_file_path(final_path).await;
+    tokio::fs::rename(part_path, &target)
         .await
-        .map_err(|e| format!("Failed to finalize download file: {e}"))
+        .map_err(|e| format!("Failed to finalize download file: {e}"))?;
+    Ok(target)
 }
 
-fn part_file_path(save_dir: &str, filename: &str) -> PathBuf {
+async fn next_available_file_path(desired_path: &Path) -> PathBuf {
+    if !tokio::fs::try_exists(desired_path).await.unwrap_or(false) {
+        return desired_path.to_path_buf();
+    }
+    let parent = desired_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = desired_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+    let (stem, ext) = split_filename_stem_ext(name);
+    for idx in 1u32..10_000 {
+        let candidate = match ext {
+            Some(ext) => format!("{stem} ({idx}).{ext}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let path = parent.join(candidate);
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return path;
+        }
+    }
+    desired_path.to_path_buf()
+}
+
+pub(crate) fn split_filename_stem_ext(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+pub(crate) fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    let mut plain_name: Option<String> = None;
+    for part in header_val.split(';').skip(1) {
+        let part = part.trim();
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if key == "filename*" {
+            let encoded = val
+                .split_once("''")
+                .map(|(_, rest)| rest)
+                .unwrap_or(val)
+                .trim_matches('"');
+            let decoded = percent_decode(encoded);
+            if !decoded.trim().is_empty() {
+                return Some(decoded);
+            }
+        } else if key == "filename" && plain_name.is_none() {
+            let unquoted = val.trim_matches('"');
+            let decoded = percent_decode(unquoted);
+            if !decoded.trim().is_empty() {
+                plain_name = Some(decoded);
+            }
+        }
+    }
+    plain_name
+}
+
+pub(crate) fn sanitize_filename(raw: &str) -> String {
+    let decoded = percent_decode(raw);
+    let leaf = decoded
+        .rsplit(['/', '\\'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("");
+
+    let mut cleaned: String = leaf
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if (c as u32) < 0x20 => '_',
+            _ => c,
+        })
+        .collect();
+
+    cleaned = cleaned.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "download.bin".to_string();
+    }
+
+    let (stem, _) = split_filename_stem_ext(&cleaned);
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn part_file_path(save_dir: &str, filename: &str) -> PathBuf {
     let final_path = PathBuf::from(save_dir).join(filename);
     PathBuf::from(format!("{}.part", final_path.display()))
 }
@@ -843,8 +1005,9 @@ fn emit_task(app: &AppHandle, task: &DownloadTask) {
 mod tests {
     use super::{
         build_segments, compute_retry_delay, is_part_file_valid_for_resume, is_retryable_status,
-        mark_task_completed, parse_retry_after_seconds, reset_task_progress,
-        supports_ranged_resume, validate_segment_response_status, ConnectionQueue,
+        mark_task_completed, parse_content_disposition_filename, parse_retry_after_seconds,
+        percent_decode, reset_task_progress, sanitize_filename, supports_ranged_resume,
+        validate_segment_response_status, ConnectionQueue,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
@@ -994,5 +1157,23 @@ mod tests {
         assert!(is_part_file_valid_for_resume(&temp_path, 1024).await);
 
         let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+
+    #[test]
+    fn filename_decoding_parsing_and_sanitization() {
+        assert_eq!(percent_decode("hello%20world%281%29.zip"), "hello world(1).zip");
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"my report.pdf\""),
+            Some("my report.pdf".to_string())
+        );
+        assert_eq!(
+            parse_content_disposition_filename(
+                "attachment; filename=\"fallback.bin\"; filename*=UTF-8''release%20v2.tar.gz"
+            ),
+            Some("release v2.tar.gz".to_string())
+        );
+        assert_eq!(sanitize_filename("../../evil:file?.exe"), "evil_file_.exe");
+        assert_eq!(sanitize_filename(".."), "download.bin");
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
     }
 }
