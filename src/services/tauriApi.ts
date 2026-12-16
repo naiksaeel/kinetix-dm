@@ -59,9 +59,9 @@ export const tauriApi = {
     return invoke<AppSettings>("get_settings");
   },
 
-  async updateSettings(settings: AppSettings): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return invoke("update_settings", { settings });
+  async updateSettings(settings: AppSettings): Promise<AppSettings> {
+    if (!isTauriRuntime()) return settings;
+    return invoke<AppSettings>("update_settings", { settings });
   },
 
   async pickFolder(defaultPath?: string, title = "Select Download Folder"): Promise<string | null> {

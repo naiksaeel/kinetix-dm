@@ -19,7 +19,7 @@ interface DownloadRowProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onOpenFolder: (task: DownloadTask) => void;
-  onRemove: (id: string) => void;
+  onRemove: (id: string, deleteFile: boolean) => void;
 }
 
 const STATUS_BADGE_CLASSES: Record<DownloadStatus, string> = {
@@ -114,8 +114,11 @@ export function DownloadRow({
         <ContextMenuItem onClick={() => onOpenFolder(task)}>
           Open folder
         </ContextMenuItem>
-        <ContextMenuItem variant="destructive" onClick={() => onRemove(task.id)}>
+        <ContextMenuItem variant="destructive" onClick={() => onRemove(task.id, false)}>
           Remove from list
+        </ContextMenuItem>
+        <ContextMenuItem variant="destructive" onClick={() => onRemove(task.id, true)}>
+          Remove &amp; delete file
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>

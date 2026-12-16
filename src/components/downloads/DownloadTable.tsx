@@ -17,7 +17,7 @@ interface DownloadTableProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onOpenFolder: (task: DownloadTask) => void;
-  onRemove: (id: string) => void;
+  onRemove: (id: string, deleteFile: boolean) => void;
 }
 
 export function DownloadTable({

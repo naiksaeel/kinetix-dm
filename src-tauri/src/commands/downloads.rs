@@ -190,12 +190,22 @@ pub async fn remove_download(
         if let Some(task) = removed {
             let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
             let part_path = part_file_path(&task.save_dir, &task.filename);
-            let _ = tokio::fs::remove_file(part_path).await;
-            let _ = tokio::fs::remove_file(final_path).await;
+            remove_file_with_retry(&part_path).await;
+            remove_file_with_retry(&final_path).await;
         }
     }
 
     Ok(())
+}
+
+async fn remove_file_with_retry(path: &Path) {
+    for _ in 0..10 {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
 }
 
 fn resolve_save_dir(save_dir: &str) -> Result<PathBuf, String> {

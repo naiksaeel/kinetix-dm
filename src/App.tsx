@@ -8,6 +8,7 @@ import { StatusBar } from "@/components/layout/StatusBar";
 import { TitleToolbar } from "@/components/layout/TitleToolbar";
 import { AddDownloadModal } from "@/components/modals/AddDownloadModal";
 import { DownloadCompleteModal } from "@/components/modals/DownloadCompleteModal";
+import { RemoveDownloadModal } from "@/components/modals/RemoveDownloadModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { tauriApi } from "@/services/tauriApi";
@@ -48,6 +49,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [pendingRemoveTask, setPendingRemoveTask] = useState<DownloadTask | null>(null);
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
@@ -198,17 +200,17 @@ export function App() {
     await runAction(() => tauriApi.openDownloadFolder(task.saveDir, task.filename));
   }
 
-  async function handleRemoveById(id: string) {
+  async function handleRemoveById(id: string, deleteFile = false) {
     await runAction(async () => {
-      await tauriApi.removeDownload(id, false);
+      await tauriApi.removeDownload(id, deleteFile);
       setTasks((prev) => prev.filter((t) => t.id !== id));
       if (selectedId === id) setSelectedId(null);
     });
   }
 
   async function handleSaveSettings(next: AppSettings) {
-    await tauriApi.updateSettings(next);
-    setSettings(next);
+    const saved = await tauriApi.updateSettings(next);
+    setSettings(saved);
   }
 
   return (
@@ -226,7 +228,7 @@ export function App() {
             onAddClick={() => setShowAddModal(true)}
             onResumeSelected={() => selectedTask && void handleResumeById(selectedTask.id)}
             onPauseSelected={() => selectedTask && void handlePauseById(selectedTask.id)}
-            onDeleteSelected={() => selectedTask && void handleRemoveById(selectedTask.id)}
+            onDeleteSelected={() => selectedTask && setPendingRemoveTask(selectedTask)}
             onSettingsClick={() => setShowSettingsModal(true)}
           />
         }
@@ -266,7 +268,7 @@ export function App() {
                 onPause={(id) => void handlePauseById(id)}
                 onResume={(id) => void handleResumeById(id)}
                 onOpenFolder={(task) => void handleOpenFolder(task)}
-                onRemove={(id) => void handleRemoveById(id)}
+                onRemove={(id, deleteFile) => void handleRemoveById(id, deleteFile)}
               />
             </div>
           </div>
@@ -300,6 +302,12 @@ export function App() {
       <DownloadCompleteModal
         task={completedQueue[0] ?? null}
         onClose={() => setCompletedQueue((prev) => prev.slice(1))}
+      />
+
+      <RemoveDownloadModal
+        task={pendingRemoveTask}
+        onClose={() => setPendingRemoveTask(null)}
+        onConfirm={handleRemoveById}
       />
     </TooltipProvider>
   );

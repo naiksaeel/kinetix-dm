@@ -39,9 +39,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/components/downloads/DownloadTable.tsx`, `src/utils/format.ts`, `src/App.tsx`)**
   - Added `formatError` in `src/utils/format.ts`, `try/catch` + inline error banner + saving state in `SettingsModal`, and `runAction`/promise `.catch` handling with a dismissible error banner in `App.tsx` covering `listDownloads`, `getSettings`, `onDownloadProgress`, pause, resume, remove, and `DownloadRow` context-menu `openDownloadFolder`.
 
-- `[TODO]` **Validate `update_settings` inputs and expose `deleteFile` on removal (`src-tauri/src/commands/settings.rs`, `src/App.tsx`)**
-  - `update_settings` accepts unclamped `default_connections` and `max_concurrent_downloads` (e.g., `0`).
-  - `handleRemoveById` hardcodes `removeDownload(id, false)`, leaving `.part` files orphaned on disk with no UI option to delete files.
+- `[DONE]` **Validate `update_settings` inputs and expose `deleteFile` on removal (`src-tauri/src/commands/settings.rs`, `src-tauri/src/commands/downloads.rs`, `src/components/modals/RemoveDownloadModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`)**
+  - Added `sanitize_settings` (with unit tests) in `settings.rs` to reject empty `default_save_dir`, clamp `default_connections` (`1..16`) and `max_concurrent_downloads` (`1..10`), normalize `0` speed limits to `None`, and return the sanitized `AppSettings`.
+  - Added `remove_file_with_retry` in `downloads.rs`, a **Remove & delete file** context-menu action in `DownloadRow`, and `RemoveDownloadModal` (with a toggle to delete `.part`/downloaded files from disk) triggered from the toolbar **Remove** button.
 
 ---
 
