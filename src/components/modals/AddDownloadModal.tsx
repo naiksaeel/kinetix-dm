@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { tauriApi } from "@/services/tauriApi";
 import type { AddDownloadRequest } from "@/types/download";
 
 interface AddDownloadModalProps {
@@ -33,6 +35,23 @@ export function AddDownloadModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (open) {
+      setSaveDir(defaultSaveDir);
+      setConnections(defaultConnections);
+      setError(null);
+    }
+  }, [open, defaultSaveDir, defaultConnections]);
+
+  async function handleBrowseFolder() {
+    try {
+      const selected = await tauriApi.pickFolder(saveDir, "Select Save Folder");
+      if (selected) setSaveDir(selected);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!url.trim()) return;
@@ -43,7 +62,7 @@ export function AddDownloadModal({
         url: url.trim(),
         filename: filename.trim() || undefined,
         saveDir: saveDir.trim() || undefined,
-        connections,
+        connections: Math.min(16, Math.max(1, Math.round(connections) || defaultConnections)),
       });
       setUrl("");
       setFilename("");
@@ -98,13 +117,27 @@ export function AddDownloadModal({
               <Label htmlFor="dl-dir" className="text-xs text-muted-foreground">
                 Save Folder
               </Label>
-              <Input
-                id="dl-dir"
-                type="text"
-                value={saveDir}
-                onChange={(e) => setSaveDir(e.target.value)}
-                className="h-8 text-xs"
-              />
+              <div className="flex items-center gap-1.5">
+                <Input
+                  id="dl-dir"
+                  type="text"
+                  value={saveDir}
+                  onChange={(e) => setSaveDir(e.target.value)}
+                  className="h-8 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleBrowseFolder()}
+                  aria-label="Browse save folder"
+                  title="Choose save folder"
+                  className="px-2.5 text-xs"
+                >
+                  <FolderOpen className="size-3.5" />
+                  <span>Browse</span>
+                </Button>
+              </div>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="dl-conn" className="text-xs text-muted-foreground">

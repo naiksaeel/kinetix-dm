@@ -11,9 +11,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Duplicate download rows on add (`src/App.tsx`)**
   - `handleAddDownload` now uses `upsertTask` so an incoming `download://progress` event arriving before `addDownload()` resolves does not create a duplicate row or overwrite live status back to `queued`.
 
-- `[TODO]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`)**
-  - `saveDir` and `connections` are initialized once from `INITIAL_SETTINGS` (`"Downloads"`, `8`) before `tauriApi.getSettings()` resolves in `src/App.tsx`, and never sync when `open` becomes `true` or after settings are saved.
-  - **Fix:** Sync draft `saveDir` and `connections` via `useEffect` when `open`, `defaultSaveDir`, or `defaultConnections` updates.
+- `[DONE]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`)**
+  - Added a `useEffect` syncing `saveDir`, `connections`, and clearing `error` whenever `open`, `defaultSaveDir`, or `defaultConnections` updates, and clamped submitted `connections` to `1..16`.
 
 - `[TODO]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
   - `download_segment` currently checks `resp.status().is_success()` when `supports_ranges` is `true`. If a server ignores `Range` and responds with `200 OK`, all segment workers download from byte `0` and corrupt the `.part` file.

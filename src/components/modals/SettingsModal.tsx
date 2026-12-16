@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,6 +11,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { tauriApi } from "@/services/tauriApi";
 import type { AppSettings } from "@/types/download";
 
 interface SettingsModalProps {
@@ -25,6 +27,16 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
   useEffect(() => {
     if (open) setDraft(settings);
   }, [open, settings]);
+
+  async function handleBrowseFolder() {
+    const selected = await tauriApi.pickFolder(
+      draft.defaultSaveDir,
+      "Select Default Download Folder",
+    );
+    if (selected) {
+      setDraft((prev) => ({ ...prev, defaultSaveDir: selected }));
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -44,13 +56,27 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
             <Label htmlFor="set-dir" className="text-xs text-muted-foreground">
               Default Download Folder
             </Label>
-            <Input
-              id="set-dir"
-              type="text"
-              value={draft.defaultSaveDir}
-              onChange={(e) => setDraft({ ...draft, defaultSaveDir: e.target.value })}
-              className="h-8 text-xs"
-            />
+            <div className="flex items-center gap-1.5">
+              <Input
+                id="set-dir"
+                type="text"
+                value={draft.defaultSaveDir}
+                onChange={(e) => setDraft({ ...draft, defaultSaveDir: e.target.value })}
+                className="h-8 text-xs"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleBrowseFolder()}
+                aria-label="Browse default download folder"
+                title="Choose default download folder"
+                className="px-2.5 text-xs"
+              >
+                <FolderOpen className="size-3.5" />
+                <span>Browse</span>
+              </Button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">

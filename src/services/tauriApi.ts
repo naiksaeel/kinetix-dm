@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { AddDownloadRequest, AppSettings, DownloadTask } from "../types/download";
 
 function isTauriRuntime(): boolean {
@@ -51,6 +52,17 @@ export const tauriApi = {
   async updateSettings(settings: AppSettings): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke("update_settings", { settings });
+  },
+
+  async pickFolder(defaultPath?: string, title = "Select Download Folder"): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: defaultPath?.trim() || undefined,
+      title,
+    });
+    return typeof selected === "string" ? selected : null;
   },
 
   async onDownloadProgress(
