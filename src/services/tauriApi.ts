@@ -7,7 +7,7 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   defaultSaveDir: "Downloads",
   defaultConnections: 8,
   maxConcurrentDownloads: 3,

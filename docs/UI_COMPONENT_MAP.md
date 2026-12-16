@@ -37,9 +37,12 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/styles/tokens.css](../src/styles/tokens.css) | Tailwind v4 + Tokens | `@theme inline` + dark workbench CSS variables |
 | [src/lib/utils.ts](../src/lib/utils.ts) | Class Utility | `cn()` Tailwind class merger |
 | [src/types/download.ts](../src/types/download.ts) | Domain Types | `DownloadTask`, `DownloadStatus`, `SegmentProgress`, `AppSettings` |
-| [src/utils/format.ts](../src/utils/format.ts) | Formatting Helpers | `formatBytes`, `formatSpeed`, `formatEta` |
+| [src/utils/format.ts](../src/utils/format.ts) | Formatting Helpers | `formatBytes`, `formatSpeed`, `formatEta`, `formatError` |
+| [src/utils/downloadFilters.ts](../src/utils/downloadFilters.ts) | Task Helpers | `upsertTask`, `computeFilterCounts`, `filterTasks`, `computeTotalSpeedBps` |
+| [src/hooks/useDownloadsWorkbench.ts](../src/hooks/useDownloadsWorkbench.ts) | Workbench Hook | Tauri IPC state, progress subscription, completion queue, and action handlers |
 | [src/services/tauriApi.ts](../src/services/tauriApi.ts) | IPC Client | Typed wrappers around `@tauri-apps/api/core` |
 | [src/components/layout/AppShell.tsx](../src/components/layout/AppShell.tsx) | `AppShell` | Grid shell binding toolbar, sidebar, main pane, drawer, status bar |
+| [src/components/layout/ErrorBanner.tsx](../src/components/layout/ErrorBanner.tsx) | `ErrorBanner` | Dismissible inline alert banner for IPC/action errors |
 | [src/components/layout/TitleToolbar.tsx](../src/components/layout/TitleToolbar.tsx) | `TitleToolbar` | Primary IDM action bar (`Button`, `Input`, `Tooltip`), settings trigger |
 | [src/components/layout/CategorySidebar.tsx](../src/components/layout/CategorySidebar.tsx) | `CategorySidebar` | Status + file-type filters with live item counts |
 | [src/components/layout/StatusBar.tsx](../src/components/layout/StatusBar.tsx) | `StatusBar` | Aggregate active count, total speed, global limit indicator |
