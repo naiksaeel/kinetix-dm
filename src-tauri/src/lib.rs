@@ -19,6 +19,8 @@ pub fn run() {
             commands::downloads::pause_download,
             commands::downloads::resume_download,
             commands::downloads::remove_download,
+            commands::downloads::open_download_folder,
+            commands::downloads::open_downloaded_file,
             commands::settings::get_settings,
             commands::settings::update_settings,
         ])

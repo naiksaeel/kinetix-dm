@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
@@ -13,6 +13,9 @@ use crate::models::{AppState, DownloadStatus, DownloadTask, SegmentProgress};
 
 const PROGRESS_EVENT: &str = "download://progress";
 const MIN_MULTI_SEGMENT_BYTES: u64 = 256 * 1024;
+const MAX_SEGMENT_RETRIES: u32 = 5;
+const MAX_RATE_LIMIT_RETRIES: u32 = 10;
+const REQUEST_PACE_MS: u64 = 100;
 
 pub struct ProbeResult {
     pub total_bytes: Option<u64>,
@@ -166,15 +169,7 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
                 }
             } else {
                 match result {
-                    Ok(()) => {
-                        task.status = DownloadStatus::Completed;
-                        if let Some(total) = task.total_bytes {
-                            task.downloaded_bytes = total;
-                        }
-                        for seg in &mut task.segments {
-                            seg.status = DownloadStatus::Completed;
-                        }
-                    }
+                    Ok(()) => mark_task_completed(task),
                     Err(err) => {
                         task.status = DownloadStatus::Error;
                         task.error_message = Some(err);
@@ -275,6 +270,8 @@ async fn execute_transfer(
         }
     });
 
+    let (abort_tx, abort_rx) = watch::channel(false);
+    let queue = Arc::new(ConnectionQueue::new(task.connections.max(1)));
     let mut handles = Vec::with_capacity(task.segments.len());
     for seg in &task.segments {
         if seg.status == DownloadStatus::Completed {
@@ -288,6 +285,8 @@ async fn execute_transfer(
         let seg_clone = seg.clone();
         let supports_ranges = task.supports_ranges && task.total_bytes.is_some();
         let cancel = cancel_rx.clone();
+        let abort = abort_rx.clone();
+        let queue_ref = Arc::clone(&queue);
 
         handles.push(tokio::spawn(async move {
             download_segment(
@@ -299,6 +298,8 @@ async fn execute_transfer(
                 seg_clone,
                 supports_ranges,
                 cancel,
+                abort,
+                queue_ref,
             )
             .await
         }));
@@ -308,8 +309,14 @@ async fn execute_transfer(
     for h in handles {
         match h.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) if first_error.is_none() => first_error = Some(e),
-            Err(e) if first_error.is_none() => first_error = Some(format!("Worker panicked: {e}")),
+            Ok(Err(e)) if first_error.is_none() => {
+                first_error = Some(e);
+                let _ = abort_tx.send(true);
+            }
+            Err(e) if first_error.is_none() => {
+                first_error = Some(format!("Worker panicked: {e}"));
+                let _ = abort_tx.send(true);
+            }
             _ => {}
         }
     }
@@ -328,6 +335,180 @@ async fn execute_transfer(
     finalize_part_file(&part_path, &final_path).await
 }
 
+struct QueueState {
+    in_flight: usize,
+    initial_max: usize,
+    max_concurrent: usize,
+    cooldown_until: Option<Instant>,
+    last_reduction_at: Option<Instant>,
+    next_launch_at: Instant,
+    rate_limit_hits: u32,
+}
+
+struct ConnectionQueue {
+    state: std::sync::Mutex<QueueState>,
+    changed_tx: watch::Sender<u64>,
+    changed_rx: watch::Receiver<u64>,
+}
+
+struct QueuePermit {
+    queue: Arc<ConnectionQueue>,
+}
+
+impl Drop for QueuePermit {
+    fn drop(&mut self) {
+        self.queue.release();
+    }
+}
+
+impl ConnectionQueue {
+    fn new(max_concurrent: usize) -> Self {
+        let (changed_tx, changed_rx) = watch::channel(0u64);
+        let initial = max_concurrent.max(1);
+        Self {
+            state: std::sync::Mutex::new(QueueState {
+                in_flight: 0,
+                initial_max: initial,
+                max_concurrent: initial,
+                cooldown_until: None,
+                last_reduction_at: None,
+                next_launch_at: Instant::now(),
+                rate_limit_hits: 0,
+            }),
+            changed_tx,
+            changed_rx,
+        }
+    }
+
+    fn release(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.in_flight = s.in_flight.saturating_sub(1);
+        self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn on_segment_completed(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cooldown_clear = s
+            .cooldown_until
+            .map(|cd| Instant::now() >= cd + Duration::from_secs(3))
+            .unwrap_or(true);
+        if cooldown_clear && s.max_concurrent < s.initial_max {
+            s.max_concurrent += 1;
+            self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    fn on_rate_limited(&self, retry_after_secs: Option<u64>) -> Duration {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // Debounce reductions so a single 429 burst across concurrent workers
+        // only steps down concurrency once instead of collapsing straight to 1.
+        let should_reduce = s
+            .last_reduction_at
+            .map(|prev| now.duration_since(prev) >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if should_reduce {
+            s.rate_limit_hits = s.rate_limit_hits.saturating_add(1);
+            if s.max_concurrent > 1 {
+                s.max_concurrent = (s.max_concurrent / 2).max(1);
+            }
+            s.last_reduction_at = Some(now);
+        }
+
+        let hits = s.rate_limit_hits.max(1);
+        let cooldown_secs = retry_after_secs
+            .map(|secs| secs.clamp(1, 30))
+            .unwrap_or_else(|| (3u64 * (1u64 << (hits - 1).min(3))).min(24));
+        let delay = Duration::from_secs(cooldown_secs);
+        let until = now + delay;
+        s.cooldown_until = Some(match s.cooldown_until {
+            Some(prev) => prev.max(until),
+            None => until,
+        });
+        self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+        delay
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        abort_rx: &mut watch::Receiver<bool>,
+    ) -> Option<QueuePermit> {
+        let mut rx = self.changed_rx.clone();
+        loop {
+            if *cancel_rx.borrow() || *abort_rx.borrow() {
+                return None;
+            }
+
+            let wait_for = {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = rx.borrow_and_update();
+                let now = Instant::now();
+                let earliest = match s.cooldown_until {
+                    Some(cd) => cd.max(s.next_launch_at),
+                    None => s.next_launch_at,
+                };
+
+                if s.in_flight < s.max_concurrent && now >= earliest {
+                    s.in_flight += 1;
+                    s.next_launch_at = now + Duration::from_millis(REQUEST_PACE_MS);
+                    return Some(QueuePermit {
+                        queue: Arc::clone(self),
+                    });
+                }
+
+                if now < earliest {
+                    Some(earliest.saturating_duration_since(now))
+                } else {
+                    None
+                }
+            };
+
+            match wait_for {
+                Some(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = rx.changed() => {}
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return None;
+                            }
+                        }
+                        _ = abort_rx.changed() => {
+                            if *abort_rx.borrow() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = rx.changed() => {}
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return None;
+                            }
+                        }
+                        _ = abort_rx.changed() => {
+                            if *abort_rx.borrow() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SegmentAttemptError {
+    message: String,
+    retryable: bool,
+    status: Option<reqwest::StatusCode>,
+    retry_after_secs: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_segment(
     client: reqwest::Client,
     url: String,
@@ -337,22 +518,121 @@ async fn download_segment(
     seg: SegmentProgress,
     supports_ranges: bool,
     mut cancel_rx: watch::Receiver<bool>,
+    mut abort_rx: watch::Receiver<bool>,
+    queue: Arc<ConnectionQueue>,
 ) -> Result<(), String> {
     let mut current_offset = seg.start_byte + seg.downloaded_bytes;
-    let mut req = client.get(&url);
-    if supports_ranges {
-        if current_offset > seg.end_byte {
+    let mut attempt: u32 = 0;
+    let mut rate_limit_attempts: u32 = 0;
+
+    loop {
+        if *cancel_rx.borrow() || *abort_rx.borrow() {
             return Ok(());
         }
-        req = req.header(RANGE, format!("bytes={current_offset}-{}", seg.end_byte));
+
+        let Some(_permit) = queue.acquire(&mut cancel_rx, &mut abort_rx).await else {
+            return Ok(());
+        };
+
+        let offset_before = current_offset;
+        let result = attempt_segment_transfer(
+            &client,
+            &url,
+            &state,
+            &file,
+            &task_id,
+            &seg,
+            supports_ranges,
+            &mut current_offset,
+            &mut cancel_rx,
+            &mut abort_rx,
+        )
+        .await;
+        drop(_permit);
+
+        match result {
+            Ok(()) => {
+                queue.on_segment_completed();
+                return Ok(());
+            }
+            Err(err) if err.status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
+                if rate_limit_attempts >= MAX_RATE_LIMIT_RETRIES {
+                    return Err(err.message);
+                }
+                rate_limit_attempts += 1;
+                let _ = queue.on_rate_limited(err.retry_after_secs);
+            }
+            Err(err) if err.retryable => {
+                if current_offset > offset_before {
+                    attempt = 0;
+                }
+                if attempt >= MAX_SEGMENT_RETRIES {
+                    return Err(err.message);
+                }
+                attempt += 1;
+                let backoff = compute_retry_delay(
+                    attempt,
+                    err.status,
+                    err.retry_after_secs,
+                    seg.index,
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    _ = abort_rx.changed() => {
+                        if *abort_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(err.message),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_segment_transfer(
+    client: &reqwest::Client,
+    url: &str,
+    state: &Arc<AppState>,
+    file: &Arc<Mutex<tokio::fs::File>>,
+    task_id: &str,
+    seg: &SegmentProgress,
+    supports_ranges: bool,
+    current_offset: &mut u64,
+    cancel_rx: &mut watch::Receiver<bool>,
+    abort_rx: &mut watch::Receiver<bool>,
+) -> Result<(), SegmentAttemptError> {
+    let mut req = client.get(url);
+    if supports_ranges {
+        if *current_offset > seg.end_byte {
+            return Ok(());
+        }
+        req = req.header(RANGE, format!("bytes={}-{}", *current_offset, seg.end_byte));
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Segment {} request failed: {e}", seg.index))?;
+    let resp = req.send().await.map_err(|e| SegmentAttemptError {
+        message: format!("Segment {} request failed: {e}", seg.index),
+        retryable: supports_ranges || *current_offset == 0,
+        status: None,
+        retry_after_secs: None,
+    })?;
 
-    validate_segment_response_status(seg.index, resp.status(), supports_ranges)?;
+    let status = resp.status();
+    let retry_after_secs = parse_retry_after_seconds(resp.headers().get(RETRY_AFTER));
+    validate_segment_response_status(seg.index, status, supports_ranges).map_err(|msg| {
+        SegmentAttemptError {
+            message: msg,
+            retryable: is_retryable_status(status),
+            status: Some(status),
+            retry_after_secs,
+        }
+    })?;
 
     let mut stream = resp.bytes_stream();
     loop {
@@ -363,29 +643,50 @@ async fn download_segment(
                 }
                 continue;
             }
+            _ = abort_rx.changed() => {
+                if *abort_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
             chunk = stream.next() => chunk,
         };
 
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let bytes = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+        let bytes = chunk_res.map_err(|e| SegmentAttemptError {
+            message: format!("Stream read error: {e}"),
+            retryable: supports_ranges || *current_offset == 0,
+            status: None,
+            retry_after_secs: None,
+        })?;
         if bytes.is_empty() {
             continue;
         }
 
         {
             let mut f = file.lock().await;
-            f.seek(SeekFrom::Start(current_offset))
+            f.seek(SeekFrom::Start(*current_offset))
                 .await
-                .map_err(|e| format!("File seek failed: {e}"))?;
+                .map_err(|e| SegmentAttemptError {
+                    message: format!("File seek failed: {e}"),
+                    retryable: false,
+                    status: None,
+                    retry_after_secs: None,
+                })?;
             f.write_all(&bytes)
                 .await
-                .map_err(|e| format!("File write failed: {e}"))?;
+                .map_err(|e| SegmentAttemptError {
+                    message: format!("File write failed: {e}"),
+                    retryable: false,
+                    status: None,
+                    retry_after_secs: None,
+                })?;
         }
 
         let len = bytes.len() as u64;
-        current_offset += len;
+        *current_offset += len;
 
         let mut tasks = state.tasks.write().await;
         if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
@@ -415,6 +716,50 @@ async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<(), S
         .map_err(|e| format!("Failed to finalize download file: {e}"))
 }
 
+fn mark_task_completed(task: &mut DownloadTask) {
+    task.status = DownloadStatus::Completed;
+    match task.total_bytes {
+        Some(total) => task.downloaded_bytes = total,
+        None => task.total_bytes = Some(task.downloaded_bytes),
+    }
+    for seg in &mut task.segments {
+        if seg.end_byte == 0 && seg.downloaded_bytes > 0 {
+            seg.end_byte = seg.downloaded_bytes.saturating_sub(1);
+        }
+        seg.status = DownloadStatus::Completed;
+    }
+}
+
+fn parse_retry_after_seconds(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    header
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn compute_retry_delay(
+    attempt: u32,
+    status: Option<reqwest::StatusCode>,
+    retry_after_secs: Option<u64>,
+    seg_index: usize,
+) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    if status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) {
+        let base_secs = retry_after_secs
+            .map(|s| s.clamp(1, 30))
+            .unwrap_or_else(|| (2u64 << shift.min(3)).min(16));
+        return Duration::from_secs(base_secs) + Duration::from_millis((seg_index as u64) * 300);
+    }
+
+    let base_ms = 500 * (1u64 << shift);
+    Duration::from_millis(base_ms + (seg_index as u64) * 100)
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 fn validate_segment_response_status(
     seg_index: usize,
     status: reqwest::StatusCode,
@@ -442,8 +787,14 @@ fn emit_task(app: &AppHandle, task: &DownloadTask) {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_segment_response_status;
+    use super::{
+        build_segments, compute_retry_delay, is_retryable_status, mark_task_completed,
+        parse_retry_after_seconds, validate_segment_response_status, ConnectionQueue,
+    };
+    use crate::models::{DownloadStatus, DownloadTask, FileCategory};
+    use reqwest::header::HeaderValue;
     use reqwest::StatusCode;
+    use std::time::Duration;
 
     #[test]
     fn ranged_segment_requires_partial_content() {
@@ -457,5 +808,75 @@ mod tests {
         assert!(validate_segment_response_status(0, StatusCode::OK, false).is_ok());
         assert!(validate_segment_response_status(0, StatusCode::PARTIAL_CONTENT, false).is_ok());
         assert!(validate_segment_response_status(0, StatusCode::INTERNAL_SERVER_ERROR, false).is_err());
+    }
+
+    #[test]
+    fn completed_unknown_size_task_populates_total_and_segment_bounds() {
+        let mut segments = build_segments(None, 8, false);
+        segments[0].downloaded_bytes = 231_728;
+        let mut task = DownloadTask {
+            id: "dl-1".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Documents,
+            total_bytes: None,
+            downloaded_bytes: 231_728,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: false,
+            connections: 1,
+            segments,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        mark_task_completed(&mut task);
+
+        assert_eq!(task.status, DownloadStatus::Completed);
+        assert_eq!(task.total_bytes, Some(231_728));
+        assert_eq!(task.segments[0].end_byte, 231_727);
+        assert_eq!(task.segments[0].status, DownloadStatus::Completed);
+    }
+
+    #[test]
+    fn retryable_statuses_match_transient_http_errors() {
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(StatusCode::OK));
+    }
+
+    #[test]
+    fn rate_limit_retry_delay_respects_retry_after_and_staggers() {
+        let header = HeaderValue::from_static("5");
+        assert_eq!(parse_retry_after_seconds(Some(&header)), Some(5));
+        assert_eq!(
+            compute_retry_delay(1, Some(StatusCode::TOO_MANY_REQUESTS), Some(5), 2),
+            Duration::from_millis(5600)
+        );
+        assert_eq!(
+            compute_retry_delay(2, Some(StatusCode::TOO_MANY_REQUESTS), None, 0),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn connection_queue_reduces_concurrency_on_rate_limit() {
+        let queue = ConnectionQueue::new(8);
+        let delay = queue.on_rate_limited(Some(4));
+        assert_eq!(delay, Duration::from_secs(4));
+        assert_eq!(queue.state.lock().unwrap().max_concurrent, 4);
+
+        // Concurrent 429s within the same 2s window should not collapse straight to 1.
+        queue.on_rate_limited(None);
+        assert_eq!(queue.state.lock().unwrap().max_concurrent, 4);
+
+        // Once cooldown has cleared, completed segments recover concurrency upward.
+        queue.state.lock().unwrap().cooldown_until = None;
+        queue.on_segment_completed();
+        assert_eq!(queue.state.lock().unwrap().max_concurrent, 5);
     }
 }

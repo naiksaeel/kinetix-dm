@@ -44,6 +44,16 @@ export const tauriApi = {
     return invoke("remove_download", { id, deleteFile });
   },
 
+  async openDownloadFolder(saveDir: string, filename?: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_download_folder", { saveDir, filename });
+  },
+
+  async openDownloadedFile(saveDir: string, filename: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_downloaded_file", { saveDir, filename });
+  },
+
   async getSettings(): Promise<AppSettings> {
     if (!isTauriRuntime()) return DEFAULT_SETTINGS;
     return invoke<AppSettings>("get_settings");

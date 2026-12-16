@@ -17,6 +17,16 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
   - Added `validate_segment_response_status` so ranged segment requests require `HTTP 206 Partial Content` instead of accepting `200 OK`, preventing overlapping full-body writes across segments (with unit tests).
 
+- `[DONE]` **Unknown-size (`Content-Length` absent) completed downloads show `0%` and narrow bottom segment bar (`src-tauri/src/engine/mod.rs`, `src/components/downloads/DownloadRow.tsx`, `src/components/downloads/SegmentInspector.tsx`)**
+  - Chunked responses without `Content-Length` (e.g., HTML/GitHub pages) left `total_bytes = None` and `end_byte = 0` on completion, causing `DownloadRow` to show `0%` and `--` size, while `SegmentInspector`'s fixed `grid-cols-8` squeezed a 1-segment download into 1/8th width.
+  - Added `mark_task_completed` to populate `total_bytes` and segment `end_byte` upon completion, fixed `DownloadRow` to show `100%` when completed and downloaded size / indeterminate pulse while streaming, and made `SegmentInspector`'s grid adapt to `task.segments.length`.
+
+- `[DONE]` **Transient segment errors & `429 Too Many Requests` fail large downloads mid-transfer (e.g., `https://fsn1-speed.hetzner.com/1GB.bin`) (`src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`, `src/components/downloads/SegmentInspector.tsx`, `src/components/downloads/DownloadRow.tsx`)**
+  - Added `connect_timeout` (15s) and `read_timeout` (30s) on the shared `reqwest::Client`, a paced `ConnectionQueue` that staggers outgoing segment requests (100 ms), enforces shared `Retry-After`/exponential cooldowns across all segments, debounces `429` concurrency step-down (once per 2s window so a burst doesn't collapse straight to `1`) and recovers concurrency on clean segment completions, plus early sibling abort on fatal errors and visible `errorMessage` rendering in `SegmentInspector` + `DownloadRow` badge tooltip.
+
+- `[DONE]` **Download completion notification modal & clickable destination path (`src/components/modals/DownloadCompleteModal.tsx`, `src/App.tsx`, `src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`, `src-tauri/src/lib.rs`)**
+  - Added `DownloadCompleteModal` triggered when a task finishes, displaying file name, size, connections, source URL, a clickable destination folder path, and **Open File** / **Open Folder** actions backed by `open_download_folder` and `open_downloaded_file` IPC commands (plus an **Open folder** item in `DownloadRow`'s context menu).
+
 - `[TODO]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
   - When `supports_ranges` is `false`, `resume_download` restarts the HTTP `GET` from byte `0` without resetting `task.downloaded_bytes` and `seg.downloaded_bytes`, causing progress to exceed `100%`.
   - **Fix:** Reset `downloaded_bytes` (and truncate/recreate `.part`) before restarting a non-range transfer.
@@ -29,8 +39,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `infer_filename` does not URL-decode (`%20`), strip Windows-invalid filename characters (`<>:"/\|?*`), guard against `..`, or parse `Content-Disposition`.
   - `finalize_part_file` deletes any existing file at `final_path` instead of auto-renaming (`file (1).ext`), and concurrent downloads with the same filename collide on the same `.part` file.
 
-- `[TODO]` **Surface download and settings errors in the UI (`src/components/downloads/SegmentInspector.tsx`, `src/components/modals/SettingsModal.tsx`, `src/App.tsx`)**
-  - `SegmentInspector` never renders `task.errorMessage` when `task.status === "error"`.
+- `[TODO]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/App.tsx`)**
   - `SettingsModal.handleSubmit` closes the modal without `try/catch` or displaying save errors.
   - `handlePauseById`, `handleResumeById`, `handleRemoveById`, and initial `listDownloads()`/`getSettings()` calls in `src/App.tsx` do not handle rejected promises.
 
@@ -61,11 +70,11 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[TODO]` **Reduce `tasks` write-lock and `File` mutex contention (`src-tauri/src/engine/mod.rs`)**
   - Every chunk read across all segment workers currently acquires `state.tasks.write().await` and `file.lock().await` for `seek` + `write_all`. Move per-segment byte counters to `AtomicU64` read by the 150 ms ticker, and batch/buffer writes or use positional writes on Windows.
 
-- `[TODO]` **Make `SegmentInspector` grid adapt to connection count (`src/components/downloads/SegmentInspector.tsx`)**
-  - Replace hardcoded `grid-cols-8` with a responsive/adaptive grid so `1–16` segments render without awkward gaps or uneven rows.
+- `[DONE]` **Make `SegmentInspector` grid adapt to connection count (`src/components/downloads/SegmentInspector.tsx`)**
+  - Updated `SegmentInspector` to compute columns from `task.segments.length` (`1..8`) instead of hardcoding `grid-cols-8`.
 
-- `[TODO]` **Improve unknown-size (`totalBytes === null`) download display (`src/components/downloads/DownloadRow.tsx`)**
-  - Show `downloadedBytes` and an indeterminate progress indicator instead of `--` size and `0%` so active unknown-size downloads don't appear stalled.
+- `[DONE]` **Improve unknown-size (`totalBytes === null`) download display (`src/components/downloads/DownloadRow.tsx`)**
+  - Updated `DownloadRow` to show `downloadedBytes` in Size, an indeterminate pulse indicator while streaming, and `100%` upon completion.
 
 - `[TODO]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
   - Wire `--status-done`, `--status-paused`, `--status-error`, and `--status-queued` from `tokens.css` instead of hardcoded Tailwind palette colors.

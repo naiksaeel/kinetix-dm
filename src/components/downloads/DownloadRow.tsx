@@ -9,6 +9,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { tauriApi } from "@/services/tauriApi";
 import type { DownloadStatus, DownloadTask } from "@/types/download";
 import { formatBytes, formatEta, formatSpeed } from "@/utils/format";
 
@@ -37,10 +38,20 @@ export function DownloadRow({
   onResume,
   onRemove,
 }: DownloadRowProps) {
+  const hasKnownTotal = task.totalBytes !== null && task.totalBytes > 0;
+  const isUnknownStreaming = task.totalBytes === null && task.status === "downloading";
   const percent =
-    task.totalBytes && task.totalBytes > 0
-      ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
-      : 0;
+    task.status === "completed"
+      ? 100
+      : hasKnownTotal
+        ? Math.min(100, (task.downloadedBytes / task.totalBytes!) * 100)
+        : 0;
+  const displaySize =
+    task.totalBytes !== null
+      ? formatBytes(task.totalBytes)
+      : task.downloadedBytes > 0
+        ? formatBytes(task.downloadedBytes)
+        : "--";
 
   return (
     <ContextMenu>
@@ -57,13 +68,16 @@ export function DownloadRow({
             {task.filename}
           </TableCell>
           <TableCell className="tabular py-1.5 text-muted-foreground">
-            {formatBytes(task.totalBytes)}
+            {displaySize}
           </TableCell>
           <TableCell className="py-1.5">
             <div className="flex items-center gap-2">
-              <Progress value={percent} className="h-1.5 w-32" />
+              <Progress
+                value={isUnknownStreaming ? 100 : percent}
+                className={cn("h-1.5 w-32", isUnknownStreaming && "animate-pulse opacity-60")}
+              />
               <span className="tabular w-9 text-right text-muted-foreground">
-                {percent.toFixed(0)}%
+                {isUnknownStreaming ? "--" : `${percent.toFixed(0)}%`}
               </span>
             </div>
           </TableCell>
@@ -76,6 +90,7 @@ export function DownloadRow({
           <TableCell className="py-1.5">
             <Badge
               variant="outline"
+              title={task.errorMessage ?? task.status}
               className={cn("capitalize", STATUS_BADGE_CLASSES[task.status])}
             >
               {task.status}
@@ -95,6 +110,11 @@ export function DownloadRow({
           </ContextMenuItem>
         )}
         <ContextMenuSeparator />
+        <ContextMenuItem
+          onClick={() => void tauriApi.openDownloadFolder(task.saveDir, task.filename)}
+        >
+          Open folder
+        </ContextMenuItem>
         <ContextMenuItem variant="destructive" onClick={() => onRemove(task.id)}>
           Remove from list
         </ContextMenuItem>

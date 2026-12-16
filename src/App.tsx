@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DownloadTable } from "@/components/downloads/DownloadTable";
 import { SegmentInspector } from "@/components/downloads/SegmentInspector";
 import { AppShell } from "@/components/layout/AppShell";
@@ -6,6 +6,7 @@ import { CategorySidebar } from "@/components/layout/CategorySidebar";
 import { StatusBar } from "@/components/layout/StatusBar";
 import { TitleToolbar } from "@/components/layout/TitleToolbar";
 import { AddDownloadModal } from "@/components/modals/AddDownloadModal";
+import { DownloadCompleteModal } from "@/components/modals/DownloadCompleteModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { tauriApi } from "@/services/tauriApi";
@@ -45,9 +46,18 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
+  const seenCompletedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    void tauriApi.listDownloads().then(setTasks);
+    void tauriApi.listDownloads().then((loaded) => {
+      for (const task of loaded) {
+        if (task.status === "completed") {
+          seenCompletedRef.current.add(task.id);
+        }
+      }
+      setTasks(loaded);
+    });
     void tauriApi.getSettings().then(setSettings);
 
     let active = true;
@@ -55,6 +65,10 @@ export function App() {
     void tauriApi.onDownloadProgress((updated) => {
       if (!active) return;
       setTasks((prev) => upsertTask(prev, updated, true));
+      if (updated.status === "completed" && !seenCompletedRef.current.has(updated.id)) {
+        seenCompletedRef.current.add(updated.id);
+        setCompletedQueue((prev) => [...prev, updated]);
+      }
     }).then((fn) => {
       if (active) {
         unlisten = fn;
@@ -221,6 +235,11 @@ export function App() {
         settings={settings}
         onClose={() => setShowSettingsModal(false)}
         onSave={handleSaveSettings}
+      />
+
+      <DownloadCompleteModal
+        task={completedQueue[0] ?? null}
+        onClose={() => setCompletedQueue((prev) => prev.slice(1))}
       />
     </TooltipProvider>
   );

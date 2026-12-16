@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 use crate::engine::{build_segments, probe_url, spawn_download_task};
@@ -149,4 +150,51 @@ pub async fn remove_download(
     }
 
     Ok(())
+}
+
+fn resolve_save_dir(save_dir: &str) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(save_dir.trim());
+    if dir.is_absolute() {
+        Ok(dir)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .map_err(|e| format!("Cannot resolve directory: {e}"))
+    }
+}
+
+#[tauri::command]
+pub async fn open_download_folder(
+    app: AppHandle,
+    save_dir: String,
+    filename: Option<String>,
+) -> Result<(), String> {
+    let abs_dir = resolve_save_dir(&save_dir)?;
+
+    if let Some(name) = filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let file_path = abs_dir.join(name);
+        if file_path.exists() {
+            return app
+                .opener()
+                .reveal_item_in_dir(&file_path)
+                .map_err(|e| format!("Failed to reveal file in folder: {e}"));
+        }
+    }
+
+    app.opener()
+        .open_path(abs_dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed to open folder: {e}"))
+}
+
+#[tauri::command]
+pub async fn open_downloaded_file(
+    app: AppHandle,
+    save_dir: String,
+    filename: String,
+) -> Result<(), String> {
+    let abs_dir = resolve_save_dir(&save_dir)?;
+    let file_path = abs_dir.join(filename.trim());
+    app.opener()
+        .open_path(file_path.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed to open file: {e}"))
 }
