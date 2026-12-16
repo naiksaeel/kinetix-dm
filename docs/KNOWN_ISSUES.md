@@ -11,8 +11,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Duplicate download rows on add (`src/App.tsx`)**
   - `handleAddDownload` now uses `upsertTask` so an incoming `download://progress` event arriving before `addDownload()` resolves does not create a duplicate row or overwrite live status back to `queued`.
 
-- `[DONE]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`)**
-  - Added a `useEffect` syncing `saveDir`, `connections`, and clearing `error` whenever `open`, `defaultSaveDir`, or `defaultConnections` updates, and clamped submitted `connections` to `1..16`.
+- `[DONE]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`, `src/components/modals/SettingsModal.tsx`)**
+  - Added a `useEffect` syncing `saveDir`, `connections`, and clearing `error` whenever `open`, `defaultSaveDir`, or `defaultConnections` updates, clamped submitted `connections` to `1..16`, and added native **Browse** folder pickers (`tauri-plugin-dialog` + `tauriApi.pickFolder`) to both `AddDownloadModal` and `SettingsModal`.
 
 - `[DONE]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
   - Added `validate_segment_response_status` so ranged segment requests require `HTTP 206 Partial Content` instead of accepting `200 OK`, preventing overlapping full-body writes across segments (with unit tests).
@@ -27,9 +27,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Download completion notification modal & clickable destination path (`src/components/modals/DownloadCompleteModal.tsx`, `src/App.tsx`, `src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`, `src-tauri/src/lib.rs`)**
   - Added `DownloadCompleteModal` triggered when a task finishes, displaying file name, size, connections, source URL, a clickable destination folder path, and **Open File** / **Open Folder** actions backed by `open_download_folder` and `open_downloaded_file` IPC commands (plus an **Open folder** item in `DownloadRow`'s context menu).
 
-- `[TODO]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
-  - When `supports_ranges` is `false`, `resume_download` restarts the HTTP `GET` from byte `0` without resetting `task.downloaded_bytes` and `seg.downloaded_bytes`, causing progress to exceed `100%`.
-  - **Fix:** Reset `downloaded_bytes` (and truncate/recreate `.part`) before restarting a non-range transfer.
+- `[DONE]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
+  - Added `supports_ranged_resume` and `reset_task_progress` in `run_download` so non-range transfers reset `downloaded_bytes`, `speed_bps`, `eta_seconds`, and segment progress to `0` before restarting from byte `0`, and `execute_transfer` truncates `.part` when `downloaded_bytes == 0` (with unit test).
 
 - `[TODO]` **Verify `.part` file existence/size on resume (`src-tauri/src/engine/mod.rs`)**
   - `execute_transfer` opens `.part` with `.create(true)` without checking if the file was deleted externally while paused, which leaves sparse zero-filled gaps for previously recorded `downloaded_bytes`.
@@ -39,9 +38,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `infer_filename` does not URL-decode (`%20`), strip Windows-invalid filename characters (`<>:"/\|?*`), guard against `..`, or parse `Content-Disposition`.
   - `finalize_part_file` deletes any existing file at `final_path` instead of auto-renaming (`file (1).ext`), and concurrent downloads with the same filename collide on the same `.part` file.
 
-- `[TODO]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/App.tsx`)**
+- `[TODO]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`)**
   - `SettingsModal.handleSubmit` closes the modal without `try/catch` or displaying save errors.
-  - `handlePauseById`, `handleResumeById`, `handleRemoveById`, and initial `listDownloads()`/`getSettings()` calls in `src/App.tsx` do not handle rejected promises.
+  - `handlePauseById`, `handleResumeById`, `handleRemoveById`, initial `listDownloads()`/`getSettings()` calls in `src/App.tsx`, and `DownloadRow` context-menu `openDownloadFolder` do not handle rejected promises.
 
 - `[TODO]` **Validate `update_settings` inputs and expose `deleteFile` on removal (`src-tauri/src/commands/settings.rs`, `src/App.tsx`)**
   - `update_settings` accepts unclamped `default_connections` and `max_concurrent_downloads` (e.g., `0`).
@@ -57,8 +56,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[TODO]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`)**
   - `StatusBar` renders `globalSpeedLimitBps` and `AppSettings` includes it, but `SettingsModal` has no input to configure it (and numeric inputs use `|| 8` / `|| 3`, making clearing/clamping awkward).
 
-- `[TODO]` **Sync `docs/PLAN.md` with existing `engine/mod.rs` work (`docs/PLAN.md`)**
-  - Phase 3 marks URL probing (`HEAD` + `GET Range: bytes=0-0`), single-stream fallback, multi-connection downloader, and `.part` pre-allocation as `[TODO]`, even though initial implementations already exist in `src-tauri/src/engine/mod.rs`. Update Phase 3 items to distinguish completed basics from remaining work (SQLite, `ETag`/`If-Range`, `Content-Disposition`, pooled buffers, tests).
+- `[TODO]` **Sync `docs/PLAN.md` and `docs/ARCHITECTURE.md` with existing `src-tauri/src/` implementation (`docs/PLAN.md`, `docs/ARCHITECTURE.md`)**
+  - `PLAN.md` Phase 3 still marks URL probing, single-stream fallback, multi-connection downloader, and `.part` pre-allocation as `[TODO]`, even though initial implementations (plus `ConnectionQueue` pacing/cooldowns) already exist in `src-tauri/src/engine/mod.rs`.
+  - `ARCHITECTURE.md` Section 5 lists `probe_url`, `open_download_location(id)`, batched `download://progress` arrays, and `download://status`, whereas the codebase implements `open_download_folder`, `open_downloaded_file`, and single-`DownloadTask` `download://progress` events.
 
 - `[TODO]` **Update package author metadata (`src-tauri/Cargo.toml`)**
   - Replace placeholder `authors = ["you"]`.

@@ -136,6 +136,9 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
         let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        if !supports_ranged_resume(task) {
+            reset_task_progress(task);
+        }
         task.status = DownloadStatus::Downloading;
         task.error_message = None;
         for seg in &mut task.segments {
@@ -206,10 +209,12 @@ async fn execute_transfer(
     let final_path = save_dir.join(&task.filename);
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
 
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).write(true).read(true);
+    if task.downloaded_bytes == 0 {
+        open_opts.truncate(true);
+    }
+    let file = open_opts
         .open(&part_path)
         .await
         .map_err(|e| format!("Cannot open part file: {e}"))?;
@@ -716,6 +721,20 @@ async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<(), S
         .map_err(|e| format!("Failed to finalize download file: {e}"))
 }
 
+fn supports_ranged_resume(task: &DownloadTask) -> bool {
+    task.supports_ranges && task.total_bytes.is_some()
+}
+
+fn reset_task_progress(task: &mut DownloadTask) {
+    task.downloaded_bytes = 0;
+    task.speed_bps = 0.0;
+    task.eta_seconds = None;
+    for seg in &mut task.segments {
+        seg.downloaded_bytes = 0;
+        seg.status = DownloadStatus::Queued;
+    }
+}
+
 fn mark_task_completed(task: &mut DownloadTask) {
     task.status = DownloadStatus::Completed;
     match task.total_bytes {
@@ -789,7 +808,8 @@ fn emit_task(app: &AppHandle, task: &DownloadTask) {
 mod tests {
     use super::{
         build_segments, compute_retry_delay, is_retryable_status, mark_task_completed,
-        parse_retry_after_seconds, validate_segment_response_status, ConnectionQueue,
+        parse_retry_after_seconds, reset_task_progress, supports_ranged_resume,
+        validate_segment_response_status, ConnectionQueue,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
@@ -878,5 +898,38 @@ mod tests {
         queue.state.lock().unwrap().cooldown_until = None;
         queue.on_segment_completed();
         assert_eq!(queue.state.lock().unwrap().max_concurrent, 5);
+    }
+
+    #[test]
+    fn non_range_resume_resets_byte_counters() {
+        let mut segments = build_segments(Some(1024), 8, false);
+        segments[0].downloaded_bytes = 512;
+        segments[0].status = DownloadStatus::Paused;
+        let mut task = DownloadTask {
+            id: "dl-nonrange".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Documents,
+            total_bytes: Some(1024),
+            downloaded_bytes: 512,
+            speed_bps: 100.0,
+            eta_seconds: Some(5.0),
+            status: DownloadStatus::Paused,
+            supports_ranges: false,
+            connections: 1,
+            segments,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        assert!(!supports_ranged_resume(&task));
+        reset_task_progress(&mut task);
+
+        assert_eq!(task.downloaded_bytes, 0);
+        assert_eq!(task.speed_bps, 0.0);
+        assert_eq!(task.eta_seconds, None);
+        assert_eq!(task.segments[0].downloaded_bytes, 0);
+        assert_eq!(task.segments[0].status, DownloadStatus::Queued);
     }
 }
