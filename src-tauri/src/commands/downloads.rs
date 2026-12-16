@@ -147,6 +147,18 @@ pub async fn pause_download(
     Ok(())
 }
 
+fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> bool {
+    let Some(task) = tasks
+        .iter_mut()
+        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
+    else {
+        return false;
+    };
+    task.status = DownloadStatus::Queued;
+    task.error_message = None;
+    true
+}
+
 #[tauri::command]
 pub async fn resume_download(
     app: AppHandle,
@@ -154,12 +166,8 @@ pub async fn resume_download(
     id: String,
 ) -> Result<(), String> {
     let can_resume = {
-        let tasks = state.tasks.read().await;
-        tasks
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
-            .unwrap_or(false)
+        let mut tasks = state.tasks.write().await;
+        try_mark_task_for_resume(&mut tasks, &id)
     };
     if can_resume {
         spawn_download_task(app, Arc::clone(state.inner()), id);
@@ -257,7 +265,7 @@ pub async fn open_downloaded_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{allocate_unique_filename, resolve_download_filename};
+    use super::{allocate_unique_filename, resolve_download_filename, try_mark_task_for_resume};
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
 
     #[test]
@@ -308,5 +316,31 @@ mod tests {
             allocate_unique_filename("nonexistent_test_dir_kinetix", "Archive.zip", &existing),
             "Archive (1).zip"
         );
+    }
+
+    #[test]
+    fn try_mark_task_for_resume_prevents_double_spawn() {
+        let mut tasks = vec![DownloadTask {
+            id: "dl-1".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Paused,
+            supports_ranges: true,
+            connections: 8,
+            segments: vec![],
+            error_message: Some("previous error".to_string()),
+            created_at: "0".to_string(),
+        }];
+
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert_eq!(tasks[0].status, DownloadStatus::Queued);
+        assert_eq!(tasks[0].error_message, None);
+        assert!(!try_mark_task_for_resume(&mut tasks, "dl-1"));
     }
 }

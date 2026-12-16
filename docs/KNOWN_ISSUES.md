@@ -43,6 +43,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - Added `sanitize_settings` (with unit tests) in `settings.rs` to reject empty `default_save_dir`, clamp `default_connections` (`1..16`) and `max_concurrent_downloads` (`1..10`), normalize `0` speed limits to `None`, and return the sanitized `AppSettings`.
   - Added `remove_file_with_retry` in `downloads.rs`, a **Remove & delete file** context-menu action in `DownloadRow`, and `RemoveDownloadModal` (with a toggle to delete `.part`/downloaded files from disk) triggered from the toolbar **Remove** button.
 
+- `[DONE]` **Prevent duplicate worker spawn on rapid `resume_download` calls (`src-tauri/src/commands/downloads.rs`)**
+  - Added `try_mark_task_for_resume` under `tasks.write()` in `resume_download` so the task transitions atomically from `Paused`/`Error` to `Queued` before spawning `run_download`, ignoring duplicate rapid resume clicks (with unit test).
+
 ---
 
 ## 2. Doc & Spec Mismatches
