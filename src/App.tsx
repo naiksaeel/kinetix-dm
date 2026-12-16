@@ -1,0 +1,221 @@
+import { useEffect, useMemo, useState } from "react";
+import { DownloadTable } from "@/components/downloads/DownloadTable";
+import { SegmentInspector } from "@/components/downloads/SegmentInspector";
+import { AppShell } from "@/components/layout/AppShell";
+import { CategorySidebar } from "@/components/layout/CategorySidebar";
+import { StatusBar } from "@/components/layout/StatusBar";
+import { TitleToolbar } from "@/components/layout/TitleToolbar";
+import { AddDownloadModal } from "@/components/modals/AddDownloadModal";
+import { SettingsModal } from "@/components/modals/SettingsModal";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { tauriApi } from "@/services/tauriApi";
+import type {
+  AddDownloadRequest,
+  AppSettings,
+  DownloadTask,
+  SidebarFilter,
+} from "@/types/download";
+
+const INITIAL_SETTINGS: AppSettings = {
+  defaultSaveDir: "Downloads",
+  defaultConnections: 8,
+  maxConcurrentDownloads: 3,
+  globalSpeedLimitBps: null,
+  clipboardWatch: true,
+  minimizeToTray: true,
+};
+
+export function App() {
+  const [tasks, setTasks] = useState<DownloadTask[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
+  const [activeFilter, setActiveFilter] = useState<SidebarFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+
+  useEffect(() => {
+    void tauriApi.listDownloads().then(setTasks);
+    void tauriApi.getSettings().then(setSettings);
+
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void tauriApi.onDownloadProgress((updated) => {
+      if (!active) return;
+      setTasks((prev) => {
+        const exists = prev.some((t) => t.id === updated.id);
+        if (!exists) return [updated, ...prev];
+        return prev.map((t) => (t.id === updated.id ? updated : t));
+      });
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setShowAddModal(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const counts = useMemo(() => {
+    const map: Record<SidebarFilter, number> = {
+      all: tasks.length,
+      "status:active": 0,
+      "status:queued": 0,
+      "status:completed": 0,
+      video: 0,
+      programs: 0,
+      documents: 0,
+      compressed: 0,
+      music: 0,
+    };
+    for (const task of tasks) {
+      if (task.status === "downloading") map["status:active"] += 1;
+      if (task.status === "queued") map["status:queued"] += 1;
+      if (task.status === "completed") map["status:completed"] += 1;
+      map[task.category] += 1;
+    }
+    return map;
+  }, [tasks]);
+
+  const filteredTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (activeFilter === "status:active" && task.status !== "downloading") return false;
+      if (activeFilter === "status:queued" && task.status !== "queued") return false;
+      if (activeFilter === "status:completed" && task.status !== "completed") return false;
+      if (
+        activeFilter !== "all" &&
+        !activeFilter.startsWith("status:") &&
+        task.category !== activeFilter
+      ) {
+        return false;
+      }
+      if (q && !task.filename.toLowerCase().includes(q) && !task.url.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [tasks, activeFilter, searchQuery]);
+
+  const selectedTask = useMemo(
+    () => tasks.find((t) => t.id === selectedId) ?? null,
+    [tasks, selectedId],
+  );
+
+  const totalSpeedBps = useMemo(
+    () =>
+      tasks.reduce(
+        (sum, t) => (t.status === "downloading" ? sum + t.speedBps : sum),
+        0,
+      ),
+    [tasks],
+  );
+
+  async function handleAddDownload(req: AddDownloadRequest) {
+    const created = await tauriApi.addDownload(req);
+    setTasks((prev) => [created, ...prev]);
+    setSelectedId(created.id);
+  }
+
+  async function handlePauseById(id: string) {
+    await tauriApi.pauseDownload(id);
+  }
+
+  async function handleResumeById(id: string) {
+    await tauriApi.resumeDownload(id);
+  }
+
+  async function handleRemoveById(id: string) {
+    await tauriApi.removeDownload(id, false);
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    if (selectedId === id) setSelectedId(null);
+  }
+
+  async function handleSaveSettings(next: AppSettings) {
+    await tauriApi.updateSettings(next);
+    setSettings(next);
+  }
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <AppShell
+        toolbar={
+          <TitleToolbar
+            hasSelection={selectedTask !== null}
+            canPause={selectedTask?.status === "downloading"}
+            canResume={
+              selectedTask?.status === "paused" || selectedTask?.status === "error"
+            }
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            onAddClick={() => setShowAddModal(true)}
+            onResumeSelected={() => selectedTask && void handleResumeById(selectedTask.id)}
+            onPauseSelected={() => selectedTask && void handlePauseById(selectedTask.id)}
+            onDeleteSelected={() => selectedTask && void handleRemoveById(selectedTask.id)}
+            onSettingsClick={() => setShowSettingsModal(true)}
+          />
+        }
+        sidebar={
+          <CategorySidebar
+            activeFilter={activeFilter}
+            counts={counts}
+            onSelectFilter={setActiveFilter}
+          />
+        }
+        main={
+          <DownloadTable
+            tasks={filteredTasks}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            onAddClick={() => setShowAddModal(true)}
+            onPause={(id) => void handlePauseById(id)}
+            onResume={(id) => void handleResumeById(id)}
+            onRemove={(id) => void handleRemoveById(id)}
+          />
+        }
+        inspector={<SegmentInspector task={selectedTask} />}
+        statusBar={
+          <StatusBar
+            activeCount={counts["status:active"]}
+            queuedCount={counts["status:queued"]}
+            totalSpeedBps={totalSpeedBps}
+            speedLimitBps={settings.globalSpeedLimitBps}
+          />
+        }
+      />
+
+      <AddDownloadModal
+        open={showAddModal}
+        defaultConnections={settings.defaultConnections}
+        defaultSaveDir={settings.defaultSaveDir}
+        onClose={() => setShowAddModal(false)}
+        onSubmit={handleAddDownload}
+      />
+
+      <SettingsModal
+        open={showSettingsModal}
+        settings={settings}
+        onClose={() => setShowSettingsModal(false)}
+        onSave={handleSaveSettings}
+      />
+    </TooltipProvider>
+  );
+}
+
+export default App;

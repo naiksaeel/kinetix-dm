@@ -1,0 +1,64 @@
+export type DownloadStatus =
+  | "queued"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "error";
+
+export type FileCategory =
+  | "all"
+  | "video"
+  | "programs"
+  | "documents"
+  | "compressed"
+  | "music";
+
+export type SidebarFilter =
+  | FileCategory
+  | "status:active"
+  | "status:queued"
+  | "status:completed";
+
+export interface SegmentProgress {
+  index: number;
+  startByte: number;
+  endByte: number;
+  downloadedBytes: number;
+  status: DownloadStatus;
+}
+
+export interface DownloadTask {
+  id: string;
+  url: string;
+  filename: string;
+  saveDir: string;
+  category: Exclude<FileCategory, "all">;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  status: DownloadStatus;
+  supportsRanges: boolean;
+  connections: number;
+  segments: SegmentProgress[];
+  errorMessage?: string;
+  createdAt: string;
+}
+
+export interface AddDownloadRequest {
+  url: string;
+  filename?: string;
+  saveDir?: string;
+  connections: number;
+  speedLimitBps?: number | null;
+  sha256Expected?: string;
+}
+
+export interface AppSettings {
+  defaultSaveDir: string;
+  defaultConnections: number;
+  maxConcurrentDownloads: number;
+  globalSpeedLimitBps: number | null;
+  clipboardWatch: boolean;
+  minimizeToTray: boolean;
+}
