@@ -9,7 +9,6 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { tauriApi } from "@/services/tauriApi";
 import type { DownloadStatus, DownloadTask } from "@/types/download";
 import { formatBytes, formatEta, formatSpeed } from "@/utils/format";
 
@@ -19,6 +18,7 @@ interface DownloadRowProps {
   onSelect: (id: string) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
+  onOpenFolder: (task: DownloadTask) => void;
   onRemove: (id: string) => void;
 }
 
@@ -36,6 +36,7 @@ export function DownloadRow({
   onSelect,
   onPause,
   onResume,
+  onOpenFolder,
   onRemove,
 }: DownloadRowProps) {
   const hasKnownTotal = task.totalBytes !== null && task.totalBytes > 0;
@@ -110,9 +111,7 @@ export function DownloadRow({
           </ContextMenuItem>
         )}
         <ContextMenuSeparator />
-        <ContextMenuItem
-          onClick={() => void tauriApi.openDownloadFolder(task.saveDir, task.filename)}
-        >
+        <ContextMenuItem onClick={() => onOpenFolder(task)}>
           Open folder
         </ContextMenuItem>
         <ContextMenuItem variant="destructive" onClick={() => onRemove(task.id)}>

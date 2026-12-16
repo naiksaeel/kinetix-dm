@@ -36,9 +36,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Sanitize inferred filenames, decode URLs, and avoid silent overwrites (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
   - Added `Content-Disposition` (`filename*` / `filename`) extraction in `probe_url`, `percent_decode`, `sanitize_filename` (strips traversal segments, Windows-invalid characters `<>:"/\|?*`, trailing dots/spaces, and Windows reserved device names), and `allocate_unique_filename` + `next_available_file_path` so existing files and concurrent `.part` transfers auto-rename (`file (1).ext`) instead of overwriting or colliding (with unit tests).
 
-- `[TODO]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`)**
-  - `SettingsModal.handleSubmit` closes the modal without `try/catch` or displaying save errors.
-  - `handlePauseById`, `handleResumeById`, `handleRemoveById`, initial `listDownloads()`/`getSettings()` calls in `src/App.tsx`, and `DownloadRow` context-menu `openDownloadFolder` do not handle rejected promises.
+- `[DONE]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/components/downloads/DownloadTable.tsx`, `src/utils/format.ts`, `src/App.tsx`)**
+  - Added `formatError` in `src/utils/format.ts`, `try/catch` + inline error banner + saving state in `SettingsModal`, and `runAction`/promise `.catch` handling with a dismissible error banner in `App.tsx` covering `listDownloads`, `getSettings`, `onDownloadProgress`, pause, resume, remove, and `DownloadRow` context-menu `openDownloadFolder`.
 
 - `[TODO]` **Validate `update_settings` inputs and expose `deleteFile` on removal (`src-tauri/src/commands/settings.rs`, `src/App.tsx`)**
   - `update_settings` accepts unclamped `default_connections` and `max_concurrent_downloads` (e.g., `0`).

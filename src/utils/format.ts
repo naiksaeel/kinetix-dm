@@ -21,3 +21,7 @@ export function formatEta(seconds: number | null): string {
   const hrs = Math.floor(mins / 60);
   return `${hrs}h ${mins % 60}m`;
 }
+
+export function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { tauriApi } from "@/services/tauriApi";
 import type { AppSettings } from "@/types/download";
+import { formatError } from "@/utils/format";
 
 interface SettingsModalProps {
   open: boolean;
@@ -23,25 +24,43 @@ interface SettingsModalProps {
 
 export function SettingsModal({ open, settings, onClose, onSave }: SettingsModalProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (open) setDraft(settings);
+    if (open) {
+      setDraft(settings);
+      setError(null);
+    }
   }, [open, settings]);
 
   async function handleBrowseFolder() {
-    const selected = await tauriApi.pickFolder(
-      draft.defaultSaveDir,
-      "Select Default Download Folder",
-    );
-    if (selected) {
-      setDraft((prev) => ({ ...prev, defaultSaveDir: selected }));
+    setError(null);
+    try {
+      const selected = await tauriApi.pickFolder(
+        draft.defaultSaveDir,
+        "Select Default Download Folder",
+      );
+      if (selected) {
+        setDraft((prev) => ({ ...prev, defaultSaveDir: selected }));
+      }
+    } catch (err) {
+      setError(formatError(err));
     }
   }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    await onSave(draft);
-    onClose();
+    setError(null);
+    setSaving(true);
+    try {
+      await onSave(draft);
+      onClose();
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -145,12 +164,14 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
             />
           </div>
 
+          {error && <p className="text-xs text-destructive">{error}</p>}
+
           <DialogFooter className="pt-1">
             <Button type="button" size="sm" variant="outline" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" size="sm">
-              Save Settings
+            <Button type="submit" size="sm" disabled={saving}>
+              {saving ? "Saving..." : "Save Settings"}
             </Button>
           </DialogFooter>
         </form>

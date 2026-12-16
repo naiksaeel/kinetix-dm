@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { DownloadTable } from "@/components/downloads/DownloadTable";
 import { SegmentInspector } from "@/components/downloads/SegmentInspector";
 import { AppShell } from "@/components/layout/AppShell";
@@ -16,6 +17,7 @@ import type {
   DownloadTask,
   SidebarFilter,
 } from "@/types/download";
+import { formatError } from "@/utils/format";
 
 const INITIAL_SETTINGS: AppSettings = {
   defaultSaveDir: "Downloads",
@@ -47,35 +49,54 @@ export function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
+  const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    void tauriApi.listDownloads().then((loaded) => {
-      for (const task of loaded) {
-        if (task.status === "completed") {
-          seenCompletedRef.current.add(task.id);
-        }
-      }
-      setTasks(loaded);
-    });
-    void tauriApi.getSettings().then(setSettings);
-
     let active = true;
+    void tauriApi
+      .listDownloads()
+      .then((loaded) => {
+        if (!active) return;
+        for (const task of loaded) {
+          if (task.status === "completed") {
+            seenCompletedRef.current.add(task.id);
+          }
+        }
+        setTasks(loaded);
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+    void tauriApi
+      .getSettings()
+      .then((loaded) => {
+        if (active) setSettings(loaded);
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
     let unlisten: (() => void) | undefined;
-    void tauriApi.onDownloadProgress((updated) => {
-      if (!active) return;
-      setTasks((prev) => upsertTask(prev, updated, true));
-      if (updated.status === "completed" && !seenCompletedRef.current.has(updated.id)) {
-        seenCompletedRef.current.add(updated.id);
-        setCompletedQueue((prev) => [...prev, updated]);
-      }
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
-    });
+    void tauriApi
+      .onDownloadProgress((updated) => {
+        if (!active) return;
+        setTasks((prev) => upsertTask(prev, updated, true));
+        if (updated.status === "completed" && !seenCompletedRef.current.has(updated.id)) {
+          seenCompletedRef.current.add(updated.id);
+          setCompletedQueue((prev) => [...prev, updated]);
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
 
     return () => {
       active = false;
@@ -149,24 +170,40 @@ export function App() {
     [tasks],
   );
 
+  async function runAction(action: () => Promise<void>) {
+    setActionError(null);
+    try {
+      await action();
+    } catch (err) {
+      setActionError(formatError(err));
+    }
+  }
+
   async function handleAddDownload(req: AddDownloadRequest) {
     const created = await tauriApi.addDownload(req);
+    setActionError(null);
     setTasks((prev) => upsertTask(prev, created, false));
     setSelectedId(created.id);
   }
 
   async function handlePauseById(id: string) {
-    await tauriApi.pauseDownload(id);
+    await runAction(() => tauriApi.pauseDownload(id));
   }
 
   async function handleResumeById(id: string) {
-    await tauriApi.resumeDownload(id);
+    await runAction(() => tauriApi.resumeDownload(id));
+  }
+
+  async function handleOpenFolder(task: DownloadTask) {
+    await runAction(() => tauriApi.openDownloadFolder(task.saveDir, task.filename));
   }
 
   async function handleRemoveById(id: string) {
-    await tauriApi.removeDownload(id, false);
-    setTasks((prev) => prev.filter((t) => t.id !== id));
-    if (selectedId === id) setSelectedId(null);
+    await runAction(async () => {
+      await tauriApi.removeDownload(id, false);
+      setTasks((prev) => prev.filter((t) => t.id !== id));
+      if (selectedId === id) setSelectedId(null);
+    });
   }
 
   async function handleSaveSettings(next: AppSettings) {
@@ -201,15 +238,38 @@ export function App() {
           />
         }
         main={
-          <DownloadTable
-            tasks={filteredTasks}
-            selectedId={selectedId}
-            onSelect={setSelectedId}
-            onAddClick={() => setShowAddModal(true)}
-            onPause={(id) => void handlePauseById(id)}
-            onResume={(id) => void handleResumeById(id)}
-            onRemove={(id) => void handleRemoveById(id)}
-          />
+          <div className="flex h-full flex-col">
+            {actionError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+              >
+                <span className="truncate" title={actionError}>
+                  {actionError}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Dismiss error"
+                  onClick={() => setActionError(null)}
+                  className="rounded p-0.5 hover:bg-destructive/20"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            )}
+            <div className="min-h-0 flex-1 overflow-auto">
+              <DownloadTable
+                tasks={filteredTasks}
+                selectedId={selectedId}
+                onSelect={setSelectedId}
+                onAddClick={() => setShowAddModal(true)}
+                onPause={(id) => void handlePauseById(id)}
+                onResume={(id) => void handleResumeById(id)}
+                onOpenFolder={(task) => void handleOpenFolder(task)}
+                onRemove={(id) => void handleRemoveById(id)}
+              />
+            </div>
+          </div>
         }
         inspector={<SegmentInspector task={selectedTask} />}
         statusBar={

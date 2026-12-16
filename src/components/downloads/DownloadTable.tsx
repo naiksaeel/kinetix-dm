@@ -16,6 +16,7 @@ interface DownloadTableProps {
   onAddClick: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
+  onOpenFolder: (task: DownloadTask) => void;
   onRemove: (id: string) => void;
 }
 
@@ -26,6 +27,7 @@ export function DownloadTable({
   onAddClick,
   onPause,
   onResume,
+  onOpenFolder,
   onRemove,
 }: DownloadTableProps) {
   if (tasks.length === 0) {
@@ -77,6 +79,7 @@ export function DownloadTable({
             onSelect={onSelect}
             onPause={onPause}
             onResume={onResume}
+            onOpenFolder={onOpenFolder}
             onRemove={onRemove}
           />
         ))}
