@@ -44,6 +44,7 @@ export interface DownloadTask {
   status: DownloadStatus;
   supportsRanges: boolean;
   connections: number;
+  requestedConnections?: number | null;
   segments: SegmentProgress[];
   etag?: string | null;
   lastModified?: string | null;

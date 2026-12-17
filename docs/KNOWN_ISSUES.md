@@ -97,5 +97,6 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
   - Updated `supports_ranged_resume` to require `task.total_bytes.is_some_and(|total| total > 0)` and reused it in `execute_transfer`, ensuring 0-byte files download via plain `GET` without sending `Range` (with unit assertions and `empty_ranged_file_completes_without_range_416` integration test).
 
-- `[TODO]` **Preserve requested `connections` across `apply_reprobe_reset` (`src-tauri/src/engine/mod.rs`)**
-  - `apply_reprobe_reset` overwrites `task.connections = task.segments.len()`, permanently lowering the requested connection count if an intermediate probe returns single-stream metadata.
+- `[DONE]` **Preserve requested `connections` across `apply_reprobe_reset` (`src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`, `src-tauri/src/db/sqlite.rs`, `src-tauri/src/commands/downloads.rs`, `src/types/download.ts`)**
+  - Added `requested_connections: Option<usize>` on `DownloadTask` (with idempotent SQLite `ALTER TABLE` migration in `db/sqlite.rs`) populated in `create_and_enqueue_download`.
+  - Updated `apply_reprobe_reset` to split segments using `task.requested_connections.unwrap_or(task.connections)` while keeping `task.connections` equal to active `segments.len()` (with unit test `apply_reprobe_reset_preserves_requested_connections_across_fallback`).

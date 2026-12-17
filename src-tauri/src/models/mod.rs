@@ -68,6 +68,8 @@ pub struct DownloadTask {
     pub status: DownloadStatus,
     pub supports_ranges: bool,
     pub connections: usize,
+    #[serde(default)]
+    pub requested_connections: Option<usize>,
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub etag: Option<String>,

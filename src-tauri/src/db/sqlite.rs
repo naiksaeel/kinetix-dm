@@ -114,7 +114,7 @@ impl Database {
                 .prepare(
                     "SELECT id, url, filename, save_dir, category, total_bytes, downloaded_bytes,
                             status, supports_ranges, etag, last_modified, connections,
-                            error_message, created_at
+                            requested_connections, error_message, created_at
                      FROM downloads
                      ORDER BY rowid DESC",
                 )
@@ -128,6 +128,7 @@ impl Database {
                     let status_str: String = row.get(7)?;
                     let supports_ranges_i64: i64 = row.get(8)?;
                     let connections_i64: i64 = row.get(11)?;
+                    let requested_conns_i64: Option<i64> = row.get(12)?;
 
                     Ok(DownloadTask {
                         id: row.get(0)?,
@@ -142,11 +143,12 @@ impl Database {
                         status: str_to_status(&status_str),
                         supports_ranges: supports_ranges_i64 != 0,
                         connections: connections_i64.max(1) as usize,
+                        requested_connections: requested_conns_i64.map(|v| v.clamp(1, 16) as usize),
                         segments: Vec::new(),
                         etag: row.get(9)?,
                         last_modified: row.get(10)?,
-                        error_message: row.get(12)?,
-                        created_at: row.get(13)?,
+                        error_message: row.get(13)?,
+                        created_at: row.get(14)?,
                     })
                 })
                 .map_err(|e| format!("Failed to read downloads from SQLite: {e}"))?;
@@ -286,6 +288,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             etag TEXT,
             last_modified TEXT,
             connections INTEGER NOT NULL DEFAULT 1,
+            requested_connections INTEGER,
             speed_limit_bps INTEGER,
             sha256_expected TEXT,
             error_message TEXT,
@@ -309,7 +312,34 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             value TEXT NOT NULL
         );",
     )
-    .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))
+    .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+    ensure_downloads_column(conn, "requested_connections", "INTEGER")
+}
+
+fn ensure_downloads_column(
+    conn: &Connection,
+    column_name: &str,
+    column_def: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(downloads)")
+        .map_err(|e| format!("Failed to inspect downloads table schema: {e}"))?;
+    let existing = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read downloads table columns: {e}"))?;
+    for col in existing {
+        let name = col.map_err(|e| format!("Failed to decode column name: {e}"))?;
+        if name == column_name {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE downloads ADD COLUMN {column_name} {column_def}"),
+        [],
+    )
+    .map_err(|e| format!("Failed to add column {column_name} to downloads: {e}"))?;
+    Ok(())
 }
 
 fn completed_at_for_task(task: &DownloadTask) -> Option<String> {
@@ -362,9 +392,9 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
         "INSERT INTO downloads (
             id, url, final_url, filename, save_dir, category, total_bytes,
             downloaded_bytes, status, supports_ranges, etag, last_modified,
-            connections, error_message, created_at, completed_at
+            connections, requested_connections, error_message, created_at, completed_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             final_url = excluded.final_url,
@@ -378,6 +408,7 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             etag = excluded.etag,
             last_modified = excluded.last_modified,
             connections = excluded.connections,
+            requested_connections = excluded.requested_connections,
             error_message = excluded.error_message,
             completed_at = COALESCE(excluded.completed_at, downloads.completed_at)",
         params![
@@ -394,6 +425,7 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             task.etag.as_deref(),
             task.last_modified.as_deref(),
             task.connections as i64,
+            task.requested_connections.map(|v| v as i64),
             task.error_message.as_deref(),
             &task.created_at,
             completed_at.as_deref(),
@@ -425,8 +457,9 @@ fn update_task_if_exists_in_tx(
                 etag = ?11,
                 last_modified = ?12,
                 connections = ?13,
-                error_message = ?14,
-                completed_at = COALESCE(?15, completed_at)
+                requested_connections = ?14,
+                error_message = ?15,
+                completed_at = COALESCE(?16, completed_at)
              WHERE id = ?1",
             params![
                 &task.id,
@@ -442,6 +475,7 @@ fn update_task_if_exists_in_tx(
                 task.etag.as_deref(),
                 task.last_modified.as_deref(),
                 task.connections as i64,
+                task.requested_connections.map(|v| v as i64),
                 task.error_message.as_deref(),
                 completed_at.as_deref(),
             ],
@@ -516,6 +550,7 @@ mod tests {
             status,
             supports_ranges: true,
             connections: 2,
+            requested_connections: Some(8),
             segments: vec![
                 SegmentProgress {
                     index: 0,

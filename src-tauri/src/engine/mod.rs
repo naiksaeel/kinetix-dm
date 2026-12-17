@@ -234,12 +234,17 @@ enum TransferOutcome {
 }
 
 fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
+    let desired_connections = task
+        .requested_connections
+        .unwrap_or(task.connections)
+        .clamp(1, 16);
     task.total_bytes = probe.total_bytes;
     task.supports_ranges = probe.supports_ranges;
     task.etag = probe.etag;
     task.last_modified = probe.last_modified;
-    task.segments = build_segments(probe.total_bytes, task.connections, probe.supports_ranges);
+    task.segments = build_segments(probe.total_bytes, desired_connections, probe.supports_ranges);
     task.connections = task.segments.len();
+    task.requested_connections = Some(desired_connections);
     reset_task_progress(task);
 }
 
@@ -1467,11 +1472,12 @@ fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segments, compute_retry_delay, if_range_validator, is_part_file_valid_for_resume,
-        is_retryable_status, mark_task_completed, parse_content_disposition_filename,
-        parse_retry_after_seconds, percent_decode, reset_task_progress, sanitize_filename,
-        supports_ranged_resume, validate_segment_response_status, write_vec_at_offset,
-        ConnectionQueue, PositionalFile, TransferProgress,
+        apply_reprobe_reset, build_segments, compute_retry_delay, if_range_validator,
+        is_part_file_valid_for_resume, is_retryable_status, mark_task_completed,
+        parse_content_disposition_filename, parse_retry_after_seconds, percent_decode,
+        reset_task_progress, sanitize_filename, supports_ranged_resume,
+        validate_segment_response_status, write_vec_at_offset, ConnectionQueue, PositionalFile,
+        ProbeResult, TransferProgress,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
@@ -1510,6 +1516,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             supports_ranges: false,
             connections: 1,
+            requested_connections: Some(8),
             segments,
             etag: None,
             last_modified: None,
@@ -1583,6 +1590,7 @@ mod tests {
             status: DownloadStatus::Paused,
             supports_ranges: false,
             connections: 1,
+            requested_connections: Some(8),
             segments,
             etag: None,
             last_modified: None,
@@ -1671,6 +1679,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             supports_ranges: true,
             connections: 4,
+            requested_connections: Some(4),
             segments,
             etag: None,
             last_modified: None,
@@ -1749,5 +1758,57 @@ mod tests {
             Some("Wed, 21 Oct 2015 07:28:00 GMT")
         );
         assert_eq!(if_range_validator(Some("W/\"weak-1\""), None), None);
+    }
+
+    #[test]
+    fn apply_reprobe_reset_preserves_requested_connections_across_fallback() {
+        let mut task = DownloadTask {
+            id: "dl-reprobe".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Documents,
+            total_bytes: Some(2 * 1024 * 1024),
+            downloaded_bytes: 128,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Paused,
+            supports_ranges: true,
+            connections: 8,
+            requested_connections: Some(8),
+            segments: build_segments(Some(2 * 1024 * 1024), 8, true),
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        apply_reprobe_reset(
+            &mut task,
+            ProbeResult {
+                total_bytes: Some(2 * 1024 * 1024),
+                supports_ranges: false,
+                suggested_filename: None,
+                etag: Some("\"v2\"".to_string()),
+                last_modified: None,
+            },
+        );
+        assert_eq!(task.connections, 1);
+        assert_eq!(task.segments.len(), 1);
+        assert_eq!(task.requested_connections, Some(8));
+
+        apply_reprobe_reset(
+            &mut task,
+            ProbeResult {
+                total_bytes: Some(2 * 1024 * 1024),
+                supports_ranges: true,
+                suggested_filename: None,
+                etag: Some("\"v3\"".to_string()),
+                last_modified: None,
+            },
+        );
+        assert_eq!(task.connections, 8);
+        assert_eq!(task.segments.len(), 8);
+        assert_eq!(task.requested_connections, Some(8));
     }
 }
