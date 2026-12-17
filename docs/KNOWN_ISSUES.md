@@ -68,8 +68,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 3. Performance, UX & Accessibility Improvements
 
-- `[TODO]` **Reduce `tasks` write-lock and `File` mutex contention (`src-tauri/src/engine/mod.rs`)**
-  - Every chunk read across all segment workers currently acquires `state.tasks.write().await` and `file.lock().await` for `seek` + `write_all`. Move per-segment byte counters to `AtomicU64` read by the 150 ms ticker, and batch/buffer writes or use positional writes on Windows.
+- `[DONE]` **Reduce `tasks` write-lock and `File` mutex contention (`src-tauri/src/engine/mod.rs`)**
+  - Replaced per-chunk `state.tasks.write().await` updates with lock-free per-segment `AtomicU64` + `AtomicBool` counters in `TransferProgress`, read by the 150 ms ticker and flushed back on transfer completion/pause/error (`sync_task_progress`).
+  - Replaced per-chunk `Mutex<tokio::fs::File>` `seek` + `write_all` with a lock-free `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix) and reusable 128 KiB per-worker write buffers flushed on capacity or 120 ms interval (with unit tests).
 
 - `[DONE]` **Make `SegmentInspector` grid adapt to connection count (`src/components/downloads/SegmentInspector.tsx`)**
   - Updated `SegmentInspector` to compute columns from `task.segments.length` (`1..8`) instead of hardcoding `grid-cols-8`.

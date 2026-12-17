@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,13 +9,14 @@ use reqwest::header::{
 };
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 
 use crate::models::{AppState, DownloadStatus, DownloadTask, SegmentProgress};
 
 const PROGRESS_EVENT: &str = "download://progress";
 const MIN_MULTI_SEGMENT_BYTES: u64 = 256 * 1024;
+const WRITE_BUFFER_CAPACITY: usize = 128 * 1024;
+const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_SEGMENT_RETRIES: u32 = 5;
 const MAX_RATE_LIMIT_RETRIES: u32 = 10;
 const REQUEST_PACE_MS: u64 = 100;
@@ -240,6 +242,147 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
     }
 }
 
+struct PositionalFile {
+    #[cfg(any(windows, unix))]
+    file: std::fs::File,
+    #[cfg(not(any(windows, unix)))]
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+impl PositionalFile {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            #[cfg(any(windows, unix))]
+            file,
+            #[cfg(not(any(windows, unix)))]
+            file: std::sync::Mutex::new(file),
+        }
+    }
+
+    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            while !buf.is_empty() {
+                let written = self.file.seek_write(buf, offset)?;
+                if written == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                buf = &buf[written..];
+                offset += written as u64;
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let _ = &mut buf;
+            let _ = &mut offset;
+            self.file.write_all_at(buf, offset)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let _ = &mut buf;
+            let _ = &mut offset;
+            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.write_all(buf)
+        }
+    }
+}
+
+struct SegmentAtomicState {
+    downloaded_bytes: AtomicU64,
+    completed: AtomicBool,
+}
+
+struct TransferProgress {
+    segments: Vec<SegmentAtomicState>,
+}
+
+impl TransferProgress {
+    fn from_task(task: &DownloadTask) -> Self {
+        let segments = task
+            .segments
+            .iter()
+            .map(|seg| SegmentAtomicState {
+                downloaded_bytes: AtomicU64::new(seg.downloaded_bytes),
+                completed: AtomicBool::new(seg.status == DownloadStatus::Completed),
+            })
+            .collect();
+        Self { segments }
+    }
+
+    fn add_written_bytes(&self, seg_index: usize, len: u64) {
+        if let Some(seg) = self.segments.get(seg_index) {
+            seg.downloaded_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
+    fn mark_segment_completed(&self, seg_index: usize) {
+        if let Some(seg) = self.segments.get(seg_index) {
+            seg.completed.store(true, Ordering::Release);
+        }
+    }
+
+    fn apply_to_task(&self, task: &mut DownloadTask) -> u64 {
+        let mut total_downloaded = 0u64;
+        for (idx, seg_atomic) in self.segments.iter().enumerate() {
+            let seg_bytes = seg_atomic.downloaded_bytes.load(Ordering::Relaxed);
+            total_downloaded += seg_bytes;
+            if let Some(seg) = task.segments.get_mut(idx) {
+                seg.downloaded_bytes = seg_bytes;
+                if seg_atomic.completed.load(Ordering::Acquire) {
+                    seg.status = DownloadStatus::Completed;
+                }
+            }
+        }
+        task.downloaded_bytes = total_downloaded;
+        total_downloaded
+    }
+}
+
+async fn sync_task_progress(state: &Arc<AppState>, task_id: &str, progress: &TransferProgress) {
+    let mut tasks = state.tasks.write().await;
+    if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+        progress.apply_to_task(task);
+    }
+}
+
+async fn write_vec_at_offset(
+    file: Arc<PositionalFile>,
+    mut buf: Vec<u8>,
+    offset: u64,
+) -> Result<Vec<u8>, (Vec<u8>, String)> {
+    tokio::task::spawn_blocking(move || {
+        let res = file.write_all_at(&buf, offset);
+        buf.clear();
+        match res {
+            Ok(()) => Ok(buf),
+            Err(e) => Err((buf, format!("File write failed: {e}"))),
+        }
+    })
+    .await
+    .map_err(|e| (Vec::new(), format!("File write task panicked: {e}")))?
+}
+
+async fn write_chunk_at_offset<B: AsRef<[u8]> + Send + 'static>(
+    file: Arc<PositionalFile>,
+    chunk: B,
+    offset: u64,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        file.write_all_at(chunk.as_ref(), offset)
+            .map_err(|e| format!("File write failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("File write task panicked: {e}"))?
+}
+
 async fn execute_transfer(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -270,11 +413,13 @@ async fn execute_transfer(
             .map_err(|e| format!("Cannot pre-allocate file: {e}"))?;
     }
 
-    let shared_file = Arc::new(Mutex::new(file));
+    let shared_file = Arc::new(PositionalFile::new(file.into_std().await));
+    let progress = Arc::new(TransferProgress::from_task(task));
 
-    // Spawn throttled 150ms progress ticker
+    // Spawn throttled 150ms progress ticker reading lock-free atomics
     let ticker_app = app.clone();
     let ticker_state = Arc::clone(state);
+    let ticker_progress = Arc::clone(&progress);
     let ticker_id = task.id.clone();
     let mut ticker_cancel = cancel_rx.clone();
     let (done_tx, mut done_rx) = watch::channel(false);
@@ -292,16 +437,17 @@ async fn execute_transfer(
                     {
                         let mut tasks = ticker_state.tasks.write().await;
                         if let Some(t) = tasks.iter_mut().find(|t| t.id == ticker_id) {
-                            let delta = t.downloaded_bytes.saturating_sub(last_bytes);
+                            let downloaded = ticker_progress.apply_to_task(t);
+                            let delta = downloaded.saturating_sub(last_bytes);
                             let speed = delta as f64 / elapsed;
                             t.speed_bps = speed;
                             t.eta_seconds = match t.total_bytes {
-                                Some(total) if speed > 1.0 && total > t.downloaded_bytes => {
-                                    Some((total - t.downloaded_bytes) as f64 / speed)
+                                Some(total) if speed > 1.0 && total > downloaded => {
+                                    Some((total - downloaded) as f64 / speed)
                                 }
                                 _ => None,
                             };
-                            last_bytes = t.downloaded_bytes;
+                            last_bytes = downloaded;
                             last_instant = now;
                             snapshot = Some(t.clone());
                         }
@@ -329,9 +475,8 @@ async fn execute_transfer(
         }
         let client = state.client.clone();
         let url = task.url.clone();
-        let state_ref = Arc::clone(state);
+        let progress_ref = Arc::clone(&progress);
         let file_ref = Arc::clone(&shared_file);
-        let id = task.id.clone();
         let seg_clone = seg.clone();
         let supports_ranges = task.supports_ranges && task.total_bytes.is_some();
         let cancel = cancel_rx.clone();
@@ -342,9 +487,8 @@ async fn execute_transfer(
             download_segment(
                 client,
                 url,
-                state_ref,
+                progress_ref,
                 file_ref,
-                id,
                 seg_clone,
                 supports_ranges,
                 cancel,
@@ -373,6 +517,7 @@ async fn execute_transfer(
 
     let _ = done_tx.send(true);
     let _ = ticker_handle.await;
+    sync_task_progress(state, &task.id, &progress).await;
 
     if *cancel_rx.borrow() {
         return Ok(task.filename.clone());
@@ -563,13 +708,49 @@ struct SegmentAttemptError {
     retry_after_secs: Option<u64>,
 }
 
+impl SegmentAttemptError {
+    fn fatal(message: String) -> Self {
+        Self {
+            message,
+            retryable: false,
+            status: None,
+            retry_after_secs: None,
+        }
+    }
+}
+
+async fn flush_write_buffer(
+    file: &Arc<PositionalFile>,
+    progress: &TransferProgress,
+    seg_index: usize,
+    current_offset: &mut u64,
+    write_buf: &mut Vec<u8>,
+) -> Result<(), SegmentAttemptError> {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let len = write_buf.len() as u64;
+    let buf = std::mem::take(write_buf);
+    match write_vec_at_offset(Arc::clone(file), buf, *current_offset).await {
+        Ok(returned_buf) => {
+            *write_buf = returned_buf;
+            *current_offset += len;
+            progress.add_written_bytes(seg_index, len);
+            Ok(())
+        }
+        Err((returned_buf, message)) => {
+            *write_buf = returned_buf;
+            Err(SegmentAttemptError::fatal(message))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
     client: reqwest::Client,
     url: String,
-    state: Arc<AppState>,
-    file: Arc<Mutex<tokio::fs::File>>,
-    task_id: String,
+    progress: Arc<TransferProgress>,
+    file: Arc<PositionalFile>,
     seg: SegmentProgress,
     supports_ranges: bool,
     mut cancel_rx: watch::Receiver<bool>,
@@ -577,6 +758,7 @@ async fn download_segment(
     queue: Arc<ConnectionQueue>,
 ) -> Result<(), String> {
     let mut current_offset = seg.start_byte + seg.downloaded_bytes;
+    let mut write_buf = Vec::with_capacity(WRITE_BUFFER_CAPACITY);
     let mut attempt: u32 = 0;
     let mut rate_limit_attempts: u32 = 0;
 
@@ -593,12 +775,12 @@ async fn download_segment(
         let result = attempt_segment_transfer(
             &client,
             &url,
-            &state,
+            &progress,
             &file,
-            &task_id,
             &seg,
             supports_ranges,
             &mut current_offset,
+            &mut write_buf,
             &mut cancel_rx,
             &mut abort_rx,
         )
@@ -654,18 +836,21 @@ async fn download_segment(
 async fn attempt_segment_transfer(
     client: &reqwest::Client,
     url: &str,
-    state: &Arc<AppState>,
-    file: &Arc<Mutex<tokio::fs::File>>,
-    task_id: &str,
+    progress: &TransferProgress,
+    file: &Arc<PositionalFile>,
     seg: &SegmentProgress,
     supports_ranges: bool,
     current_offset: &mut u64,
+    write_buf: &mut Vec<u8>,
     cancel_rx: &mut watch::Receiver<bool>,
     abort_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), SegmentAttemptError> {
+    write_buf.clear();
+
     let mut req = client.get(url);
     if supports_ranges {
         if *current_offset > seg.end_byte {
+            progress.mark_segment_completed(seg.index);
             return Ok(());
         }
         req = req.header(RANGE, format!("bytes={}-{}", *current_offset, seg.end_byte));
@@ -690,16 +875,20 @@ async fn attempt_segment_transfer(
     })?;
 
     let mut stream = resp.bytes_stream();
+    let mut last_flush = Instant::now();
+
     loop {
         let next_chunk = tokio::select! {
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
+                    flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
                     return Ok(());
                 }
                 continue;
             }
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
+                    let _ = flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await;
                     return Ok(());
                 }
                 continue;
@@ -710,54 +899,53 @@ async fn attempt_segment_transfer(
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let bytes = chunk_res.map_err(|e| SegmentAttemptError {
-            message: format!("Stream read error: {e}"),
-            retryable: supports_ranges || *current_offset == 0,
-            status: None,
-            retry_after_secs: None,
-        })?;
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+                return Err(SegmentAttemptError {
+                    message: format!("Stream read error: {e}"),
+                    retryable: supports_ranges || *current_offset == 0,
+                    status: None,
+                    retry_after_secs: None,
+                });
+            }
+        };
         if bytes.is_empty() {
             continue;
         }
 
-        {
-            let mut f = file.lock().await;
-            f.seek(SeekFrom::Start(*current_offset))
-                .await
-                .map_err(|e| SegmentAttemptError {
-                    message: format!("File seek failed: {e}"),
-                    retryable: false,
-                    status: None,
-                    retry_after_secs: None,
-                })?;
-            f.write_all(&bytes)
-                .await
-                .map_err(|e| SegmentAttemptError {
-                    message: format!("File write failed: {e}"),
-                    retryable: false,
-                    status: None,
-                    retry_after_secs: None,
-                })?;
+        let buffer_would_overflow =
+            !write_buf.is_empty() && write_buf.len() + bytes.len() > WRITE_BUFFER_CAPACITY;
+        if buffer_would_overflow {
+            flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+            last_flush = Instant::now();
         }
 
-        let len = bytes.len() as u64;
-        *current_offset += len;
+        let is_large_direct_chunk =
+            write_buf.is_empty() && bytes.len() >= WRITE_BUFFER_CAPACITY;
+        if is_large_direct_chunk {
+            let len = bytes.len() as u64;
+            write_chunk_at_offset(Arc::clone(file), bytes, *current_offset)
+                .await
+                .map_err(SegmentAttemptError::fatal)?;
+            *current_offset += len;
+            progress.add_written_bytes(seg.index, len);
+            last_flush = Instant::now();
+            continue;
+        }
 
-        let mut tasks = state.tasks.write().await;
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
-            t.downloaded_bytes += len;
-            if let Some(s) = t.segments.get_mut(seg.index) {
-                s.downloaded_bytes += len;
-            }
+        write_buf.extend_from_slice(&bytes);
+        let should_flush_buffer = write_buf.len() >= WRITE_BUFFER_CAPACITY
+            || last_flush.elapsed() >= WRITE_FLUSH_INTERVAL;
+        if should_flush_buffer {
+            flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+            last_flush = Instant::now();
         }
     }
 
-    let mut tasks = state.tasks.write().await;
-    if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
-        if let Some(s) = t.segments.get_mut(seg.index) {
-            s.status = DownloadStatus::Completed;
-        }
-    }
+    flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+    progress.mark_segment_completed(seg.index);
 
     Ok(())
 }
@@ -1007,11 +1195,13 @@ mod tests {
         build_segments, compute_retry_delay, is_part_file_valid_for_resume, is_retryable_status,
         mark_task_completed, parse_content_disposition_filename, parse_retry_after_seconds,
         percent_decode, reset_task_progress, sanitize_filename, supports_ranged_resume,
-        validate_segment_response_status, ConnectionQueue,
+        validate_segment_response_status, write_vec_at_offset, ConnectionQueue, PositionalFile,
+        TransferProgress,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
     use reqwest::StatusCode;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -1175,5 +1365,87 @@ mod tests {
         assert_eq!(sanitize_filename("../../evil:file?.exe"), "evil_file_.exe");
         assert_eq!(sanitize_filename(".."), "download.bin");
         assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+    }
+
+    #[test]
+    fn transfer_progress_atomics_sync_to_task_accurately() {
+        let mut segments = build_segments(Some(1024 * 1024), 4, true);
+        segments[0].downloaded_bytes = 100;
+        let mut task = DownloadTask {
+            id: "dl-atomics".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Documents,
+            total_bytes: Some(1024 * 1024),
+            downloaded_bytes: 100,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 4,
+            segments,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        let progress = TransferProgress::from_task(&task);
+        progress.add_written_bytes(0, 400);
+        progress.add_written_bytes(2, 1024);
+        progress.mark_segment_completed(2);
+
+        let total = progress.apply_to_task(&mut task);
+        assert_eq!(total, 1524);
+        assert_eq!(task.downloaded_bytes, 1524);
+        assert_eq!(task.segments[0].downloaded_bytes, 500);
+        assert_eq!(task.segments[2].downloaded_bytes, 1024);
+        assert_eq!(task.segments[2].status, DownloadStatus::Completed);
+        assert_eq!(task.segments[1].status, DownloadStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn positional_file_concurrent_writes_preserve_disjoint_segments() {
+        let mut temp_path = std::env::temp_dir();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        temp_path.push(format!("kinetixdm_pos_test_{unique}.part"));
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .truncate(true)
+            .open(&temp_path)
+            .unwrap();
+        file.set_len(256).unwrap();
+        let positional = Arc::new(PositionalFile::new(file));
+
+        let mut handles = Vec::new();
+        for seg_idx in 0u8..4 {
+            let file_ref = Arc::clone(&positional);
+            handles.push(tokio::spawn(async move {
+                let payload = vec![seg_idx + 1; 64];
+                let returned = write_vec_at_offset(file_ref, payload, u64::from(seg_idx) * 64)
+                    .await
+                    .unwrap();
+                assert!(returned.is_empty());
+                assert!(returned.capacity() >= 64);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        drop(positional);
+
+        let written = tokio::fs::read(&temp_path).await.unwrap();
+        assert_eq!(written.len(), 256);
+        assert!(written[0..64].iter().all(|&b| b == 1));
+        assert!(written[64..128].iter().all(|&b| b == 2));
+        assert!(written[128..192].iter().all(|&b| b == 3));
+        assert!(written[192..256].iter().all(|&b| b == 4));
+
+        let _ = tokio::fs::remove_file(&temp_path).await;
     }
 }
