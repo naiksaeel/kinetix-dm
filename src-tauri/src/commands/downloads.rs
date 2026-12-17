@@ -133,7 +133,7 @@ pub async fn create_and_enqueue_download(
     };
 
     state.db.upsert_task_async(task.clone()).await?;
-    spawn_download_task(app, state, id);
+    spawn_download_task(app, state, id).await;
     Ok(task)
 }
 
@@ -148,8 +148,8 @@ pub async fn add_download(
 
 pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     let tokens = state.cancel_tokens.read().await;
-    if let Some(tx) = tokens.get(id) {
-        let _ = tx.send(true);
+    if let Some(control) = tokens.get(id) {
+        let _ = control.cancel_tx.send(true);
     }
     Ok(())
 }
@@ -182,7 +182,7 @@ pub async fn resume_download_by_id(
     };
     if let Some(task) = queued_task {
         let _ = state.db.update_task_if_exists_async(task).await;
-        spawn_download_task(app, state, id);
+        spawn_download_task(app, state, id).await;
         return Ok(true);
     }
     Ok(false)
@@ -198,17 +198,32 @@ pub async fn resume_download(
     Ok(())
 }
 
+async fn wait_for_task_shutdown(done_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !*done_rx.borrow_and_update() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, done_rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+}
+
 pub async fn remove_download_by_id(
     state: &Arc<AppState>,
     id: &str,
     delete_file: bool,
 ) -> Result<(), String> {
-    {
+    let mut done_rx = {
         let tokens = state.cancel_tokens.read().await;
-        if let Some(tx) = tokens.get(id) {
-            let _ = tx.send(true);
-        }
-    }
+        tokens.get(id).map(|control| {
+            let _ = control.cancel_tx.send(true);
+            control.done_rx.clone()
+        })
+    };
 
     let removed = {
         let mut tasks = state.tasks.write().await;
@@ -219,6 +234,9 @@ pub async fn remove_download_by_id(
     state.db.delete_task_async(id.to_string()).await?;
 
     if delete_file {
+        if let Some(ref mut rx) = done_rx {
+            wait_for_task_shutdown(rx).await;
+        }
         if let Some(task) = removed {
             let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
             let part_path = part_file_path(&task.save_dir, &task.filename);

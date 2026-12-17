@@ -12,7 +12,9 @@ use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::sync::watch;
 
-use crate::models::{AppState, DownloadStatus, DownloadTask, SegmentProgress};
+use crate::models::{
+    ActiveTaskControl, AppState, DownloadStatus, DownloadTask, SegmentProgress,
+};
 
 const PROGRESS_EVENT: &str = "download://progress";
 const MIN_MULTI_SEGMENT_BYTES: u64 = 256 * 1024;
@@ -198,9 +200,31 @@ pub fn build_segments(total_bytes: Option<u64>, connections: usize, supports_ran
     }
 }
 
-pub fn spawn_download_task(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
+struct TaskDoneGuard(watch::Sender<bool>);
+
+impl Drop for TaskDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+pub async fn spawn_download_task(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+    {
+        let mut tokens = state.cancel_tokens.write().await;
+        tokens.insert(
+            id.clone(),
+            ActiveTaskControl {
+                cancel_tx,
+                done_rx,
+            },
+        );
+    }
+
     tauri::async_runtime::spawn(async move {
-        run_download(app, state, id).await;
+        let _done_guard = TaskDoneGuard(done_tx);
+        run_download_with_control(app, state, id, cancel_rx).await;
     });
 }
 
@@ -219,16 +243,41 @@ fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
     reset_task_progress(task);
 }
 
-pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    {
-        let mut tokens = state.cancel_tokens.write().await;
-        tokens.insert(id.clone(), cancel_tx);
+async fn probe_url_cancellable(
+    client: &reqwest::Client,
+    url: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<Result<ProbeResult, String>> {
+    let probe_fut = probe_url(client, url);
+    tokio::pin!(probe_fut);
+    loop {
+        if *cancel_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            res = &mut probe_fut => return Some(res),
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return None;
+                }
+            }
+        }
     }
+}
 
+async fn run_download_with_control(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+    id: String,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     let mut restarted_on_change = false;
 
     let result: Result<String, String> = loop {
+        if *cancel_rx.borrow() {
+            break Ok(String::new());
+        }
+
         let resume_meta = {
             let tasks = state.tasks.read().await;
             let Some(task) = tasks.iter().find(|t| t.id == id) else {
@@ -260,14 +309,20 @@ pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: Stri
             Some((part_path, total, url, has_validator)) => {
                 let valid_file = is_part_file_valid_for_resume(&part_path, total).await;
                 if valid_file && has_validator {
-                    let next_probe = probe_url(&state.client, &url).await.ok();
-                    (true, next_probe)
+                    match probe_url_cancellable(&state.client, &url, &mut cancel_rx).await {
+                        Some(probe_res) => (true, probe_res.ok()),
+                        None => (true, None),
+                    }
                 } else {
                     (valid_file, None)
                 }
             }
             None => (true, None),
         };
+
+        if *cancel_rx.borrow() {
+            break Ok(String::new());
+        }
 
         let task_snapshot = {
             let mut tasks = state.tasks.write().await;
@@ -302,18 +357,22 @@ pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: Stri
             Ok(TransferOutcome::Finished(final_name)) => break Ok(final_name),
             Ok(TransferOutcome::ResourceChanged) if !restarted_on_change => {
                 restarted_on_change = true;
-                if let Ok(probe) = probe_url(&state.client, &task_snapshot.url).await {
-                    let mut tasks = state.tasks.write().await;
-                    if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
-                        apply_reprobe_reset(task, probe);
+                match probe_url_cancellable(&state.client, &task_snapshot.url, &mut cancel_rx).await {
+                    Some(Ok(probe)) => {
+                        let mut tasks = state.tasks.write().await;
+                        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                            apply_reprobe_reset(task, probe);
+                        }
                     }
-                } else {
-                    let mut tasks = state.tasks.write().await;
-                    if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
-                        reset_task_progress(task);
-                        task.etag = None;
-                        task.last_modified = None;
+                    Some(Err(_)) => {
+                        let mut tasks = state.tasks.write().await;
+                        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                            reset_task_progress(task);
+                            task.etag = None;
+                            task.last_modified = None;
+                        }
                     }
+                    None => break Ok(String::new()),
                 }
             }
             Ok(TransferOutcome::ResourceChanged) => {
@@ -1025,13 +1084,34 @@ async fn attempt_segment_transfer(
         }
     }
 
-    let resp = req.send().await.map_err(|e| SegmentAttemptError {
-        message: format!("Segment {} request failed: {e}", seg.index),
-        retryable: supports_ranges || *current_offset == 0,
-        resource_changed: false,
-        status: None,
-        retry_after_secs: None,
-    })?;
+    let send_fut = req.send();
+    tokio::pin!(send_fut);
+    let resp = loop {
+        if *cancel_rx.borrow() || *abort_rx.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            res = &mut send_fut => {
+                break res.map_err(|e| SegmentAttemptError {
+                    message: format!("Segment {} request failed: {e}", seg.index),
+                    retryable: supports_ranges || *current_offset == 0,
+                    resource_changed: false,
+                    status: None,
+                    retry_after_secs: None,
+                })?;
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = abort_rx.changed() => {
+                if *abort_rx.borrow() {
+                    return Ok(());
+                }
+            }
+        }
+    };
 
     let status = resp.status();
     if supports_ranges && if_range.is_some() && status == reqwest::StatusCode::OK {

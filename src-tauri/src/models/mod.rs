@@ -118,10 +118,16 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Clone)]
+pub struct ActiveTaskControl {
+    pub cancel_tx: watch::Sender<bool>,
+    pub done_rx: watch::Receiver<bool>,
+}
+
 pub struct AppState {
     pub tasks: RwLock<Vec<DownloadTask>>,
     pub settings: RwLock<AppSettings>,
-    pub cancel_tokens: RwLock<HashMap<String, watch::Sender<bool>>>,
+    pub cancel_tokens: RwLock<HashMap<String, ActiveTaskControl>>,
     pub client: reqwest::Client,
     pub db: Arc<Database>,
     next_id: AtomicU64,

@@ -90,8 +90,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - Added `update_task_if_exists` / `update_task_if_exists_async` (`UPDATE downloads ... WHERE id = ?1`, skipping segment replacement when `0` rows match) and shared `replace_segments_in_tx` / `completed_at_for_task` helpers in `sqlite.rs`.
   - Kept `upsert_task_async` for initial creation in `create_and_enqueue_download` and switched `resume_download_by_id`, `run_download`, and the 150 ms ticker checkpoints to `update_task_if_exists_async` (with unit test `update_task_if_exists_does_not_resurrect_deleted_task`).
 
-- `[TODO]` **Wait for worker shutdown before deleting `.part` files on active removal (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
-  - `remove_download_by_id(..., delete_file: true)` signals `cancel_tokens` and immediately retries deletion for 500 ms (`remove_file_with_retry`) without awaiting `PositionalFile` handle release, which can leave an orphaned `.part` file on Windows if a flush takes longer than 500 ms.
+- `[DONE]` **Wait for worker shutdown before deleting `.part` files on active removal (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`)**
+  - Replaced bare `watch::Sender<bool>` entries in `AppState::cancel_tokens` with `ActiveTaskControl { cancel_tx, done_rx }`, registered prior to spawning `run_download_with_control` and signaled via an RAII `TaskDoneGuard` after `execute_transfer` drops `PositionalFile`.
+  - Raced `probe_url_cancellable` and `req.send()` against `cancel_rx`/`abort_rx`, and updated `remove_download_by_id(..., delete_file: true)` to await `wait_for_task_shutdown` (up to 5 s) before deleting `.part` and final files (with integration test).
 
 - `[TODO]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
   - Update `supports_ranged_resume` to check `task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)` to match `execute_transfer`.
