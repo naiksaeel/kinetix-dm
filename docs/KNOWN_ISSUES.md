@@ -1,6 +1,6 @@
-# KinetixDM — Phase 1 & 2 Fixes and Improvements
+# KinetixDM — Known Issues & Improvements
 
-Tracking bugs, specification mismatches, and technical improvements identified during the Phase 1 & 2 audit.
+Tracking bugs, specification mismatches, and technical improvements identified during Phase 1–3 audits.
 
 Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
@@ -81,3 +81,20 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
   - Mapped `--color-status-done`, `--color-status-paused`, `--color-status-error`, and `--color-status-queued` in `src/styles/tokens.css` (`@theme inline`) and updated `DownloadRow.tsx` (`STATUS_BADGE_CLASSES`, `DOWNLOAD_STATUS`) to use semantic status tokens instead of hardcoded Tailwind palette colors.
   - Added `aria-label="Settings"` to the icon-only Settings button in `TitleToolbar.tsx`.
+
+---
+
+## 4. Phase 3 Follow-up Issues
+
+- `[TODO]` **Prevent in-flight SQLite checkpoints from resurrecting deleted downloads (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
+  - The 150 ms ticker (`DB_CHECKPOINT_TICKS`) and `run_download` currently call `upsert_task_async` (`INSERT ... ON CONFLICT DO UPDATE`). If `remove_download_by_id` deletes a task between snapshot clone and DB write, the in-flight upsert can re-insert the deleted row.
+  - Restrict `INSERT` to `create_and_enqueue_download` and use an `UPDATE downloads ... WHERE id = ?1` helper (`update_task_if_exists_async`) for checkpoints and status updates so deleted tasks are never re-inserted.
+
+- `[TODO]` **Wait for worker shutdown before deleting `.part` files on active removal (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
+  - `remove_download_by_id(..., delete_file: true)` signals `cancel_tokens` and immediately retries deletion for 500 ms (`remove_file_with_retry`) without awaiting `PositionalFile` handle release, which can leave an orphaned `.part` file on Windows if a flush takes longer than 500 ms.
+
+- `[TODO]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
+  - Update `supports_ranged_resume` to check `task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)` to match `execute_transfer`.
+
+- `[TODO]` **Preserve requested `connections` across `apply_reprobe_reset` (`src-tauri/src/engine/mod.rs`)**
+  - `apply_reprobe_reset` overwrites `task.connections = task.segments.len()`, permanently lowering the requested connection count if an intermediate probe returns single-stream metadata.
