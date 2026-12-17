@@ -1,11 +1,32 @@
-import type { DownloadStatus } from "../types/download";
+import { DOWNLOAD_STATUS, type DownloadStatus } from "../types/download.ts";
 
-export type WorkbenchShortcutAction =
-  | { type: "open-add-modal" }
-  | { type: "close-modal" }
-  | { type: "request-remove-selected" }
-  | { type: "pause-selected" }
-  | { type: "resume-selected" };
+export const WORKBENCH_SHORTCUT_ACTION = {
+  OPEN_ADD_MODAL: "open-add-modal",
+  CLOSE_MODAL: "close-modal",
+  REQUEST_REMOVE_SELECTED: "request-remove-selected",
+  PAUSE_SELECTED: "pause-selected",
+  RESUME_SELECTED: "resume-selected",
+} as const;
+
+export type WorkbenchShortcutActionType =
+  (typeof WORKBENCH_SHORTCUT_ACTION)[keyof typeof WORKBENCH_SHORTCUT_ACTION];
+
+export type WorkbenchShortcutAction = {
+  type: WorkbenchShortcutActionType;
+};
+
+export const SHORTCUT_KEY = {
+  ADD_URL: "n",
+  ESCAPE: "Escape",
+  DELETE: "Delete",
+  SPACE: " ",
+  SPACE_CODE: "Space",
+} as const;
+
+export const RESUMABLE_STATUSES: ReadonlySet<DownloadStatus> = new Set([
+  DOWNLOAD_STATUS.PAUSED,
+  DOWNLOAD_STATUS.ERROR,
+]);
 
 export interface ShortcutEventLike {
   key: string;
@@ -27,13 +48,10 @@ export interface ShortcutContext {
 }
 
 export function isAddUrlShortcut(event: ShortcutEventLike): boolean {
-  return (
-    event.ctrlKey &&
-    !event.metaKey &&
-    !event.altKey &&
-    !event.shiftKey &&
-    event.key.toLowerCase() === "n"
-  );
+  const hasOnlyCtrlModifier =
+    event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+  const isAddKey = event.key.toLowerCase() === SHORTCUT_KEY.ADD_URL;
+  return hasOnlyCtrlModifier && isAddKey;
 }
 
 /**
@@ -44,45 +62,60 @@ export function resolveWorkbenchShortcut(
   event: ShortcutEventLike,
   ctx: ShortcutContext,
 ): WorkbenchShortcutAction | null {
-  if (event.key === "Escape") {
-    if (ctx.hasOpenModal && !event.defaultPrevented) {
-      return { type: "close-modal" };
-    }
-    return null;
+  const isEscapeKey = event.key === SHORTCUT_KEY.ESCAPE;
+  if (isEscapeKey) {
+    const shouldCloseModal = ctx.hasOpenModal && !event.defaultPrevented;
+    return shouldCloseModal ? { type: WORKBENCH_SHORTCUT_ACTION.CLOSE_MODAL } : null;
   }
 
-  if (isAddUrlShortcut(event)) {
-    if (ctx.hasOpenModal || event.repeat) return null;
-    return { type: "open-add-modal" };
+  const isAddShortcut = isAddUrlShortcut(event);
+  if (isAddShortcut) {
+    const canOpenAddModal = !ctx.hasOpenModal && !event.repeat;
+    return canOpenAddModal
+      ? { type: WORKBENCH_SHORTCUT_ACTION.OPEN_ADD_MODAL }
+      : null;
   }
 
-  if (
+  const hasModifierKey =
+    event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+  const isShortcutBlocked =
     ctx.hasOpenModal ||
     ctx.isMenuOpen ||
-    event.repeat ||
-    event.defaultPrevented ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.altKey ||
-    event.shiftKey
-  ) {
+    Boolean(event.repeat) ||
+    Boolean(event.defaultPrevented) ||
+    hasModifierKey;
+  if (isShortcutBlocked) {
     return null;
   }
 
-  if (event.key === "Delete") {
-    if (ctx.isEditableTarget || ctx.selectedStatus === null) return null;
-    return { type: "request-remove-selected" };
+  const isDeleteKey = event.key === SHORTCUT_KEY.DELETE;
+  if (isDeleteKey) {
+    const canRemoveSelected = !ctx.isEditableTarget && ctx.selectedStatus !== null;
+    return canRemoveSelected
+      ? { type: WORKBENCH_SHORTCUT_ACTION.REQUEST_REMOVE_SELECTED }
+      : null;
   }
 
-  if (event.code === "Space" || event.key === " ") {
-    if (ctx.isEditableTarget || ctx.isInteractiveTarget || ctx.selectedStatus === null) {
+  const isSpaceKey =
+    event.code === SHORTCUT_KEY.SPACE_CODE || event.key === SHORTCUT_KEY.SPACE;
+  if (isSpaceKey) {
+    const canToggleSelection =
+      !ctx.isEditableTarget &&
+      !ctx.isInteractiveTarget &&
+      ctx.selectedStatus !== null;
+    if (!canToggleSelection) {
       return null;
     }
-    if (ctx.selectedStatus === "downloading") {
-      return { type: "pause-selected" };
+
+    const isDownloading = ctx.selectedStatus === DOWNLOAD_STATUS.DOWNLOADING;
+    if (isDownloading) {
+      return { type: WORKBENCH_SHORTCUT_ACTION.PAUSE_SELECTED };
     }
-    if (ctx.selectedStatus === "paused" || ctx.selectedStatus === "error") {
-      return { type: "resume-selected" };
+
+    const isResumable =
+      ctx.selectedStatus !== null && RESUMABLE_STATUSES.has(ctx.selectedStatus);
+    if (isResumable) {
+      return { type: WORKBENCH_SHORTCUT_ACTION.RESUME_SELECTED };
     }
   }
 

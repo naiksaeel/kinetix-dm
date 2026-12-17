@@ -41,6 +41,7 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/utils/downloadFilters.ts](../src/utils/downloadFilters.ts) | Task Helpers | `upsertTask`, `computeFilterCounts`, `filterTasks`, `computeTotalSpeedBps` |
 | [src/utils/keyboardShortcuts.ts](../src/utils/keyboardShortcuts.ts) | Shortcut Helpers | `resolveWorkbenchShortcut`, `isAddUrlShortcut` for global workbench keys |
 | [src/hooks/useDownloadsWorkbench.ts](../src/hooks/useDownloadsWorkbench.ts) | Workbench Hook | Tauri IPC state, progress subscription, completion queue, and action handlers |
+| [src/hooks/useWorkbenchShortcuts.ts](../src/hooks/useWorkbenchShortcuts.ts) | Shortcut Hook | Global `window` keydown listener & modal/selection shortcut dispatch |
 | [src/services/tauriApi.ts](../src/services/tauriApi.ts) | IPC Client | Typed wrappers around `@tauri-apps/api/core` |
 | [src/components/layout/AppShell.tsx](../src/components/layout/AppShell.tsx) | `AppShell` | Grid shell binding toolbar, sidebar, main pane, drawer, status bar |
 | [src/components/layout/ErrorBanner.tsx](../src/components/layout/ErrorBanner.tsx) | `ErrorBanner` | Dismissible inline alert banner for IPC/action errors |
