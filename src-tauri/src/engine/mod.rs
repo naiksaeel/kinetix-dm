@@ -295,7 +295,7 @@ pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: Stri
             task.clone()
         };
 
-        let _ = state.db.upsert_task_async(task_snapshot.clone()).await;
+        let _ = state.db.update_task_if_exists_async(task_snapshot.clone()).await;
         emit_task(app.as_ref(), &task_snapshot);
 
         match execute_transfer(app.as_ref(), &state, &task_snapshot, cancel_rx.clone()).await {
@@ -365,7 +365,7 @@ pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: Stri
     };
 
     if let Some(task) = final_snapshot {
-        let _ = state.db.upsert_task_async(task.clone()).await;
+        let _ = state.db.update_task_if_exists_async(task.clone()).await;
         emit_task(app.as_ref(), &task);
     }
 }
@@ -585,7 +585,7 @@ async fn execute_transfer(
                     if let Some(t) = snapshot {
                         emit_task(ticker_app.as_ref(), &t);
                         if tick_count % DB_CHECKPOINT_TICKS == 0 {
-                            let _ = ticker_state.db.upsert_task_async(t).await;
+                            let _ = ticker_state.db.update_task_if_exists_async(t).await;
                         }
                     }
                 }

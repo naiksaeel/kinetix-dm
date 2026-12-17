@@ -72,6 +72,27 @@ impl Database {
             .map_err(|e| format!("Database write task panicked: {e}"))?
     }
 
+    pub fn update_task_if_exists(&self, task: &DownloadTask) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin SQLite transaction: {e}"))?;
+        let updated = update_task_if_exists_in_tx(&tx, task)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit SQLite transaction: {e}"))?;
+        Ok(updated)
+    }
+
+    pub async fn update_task_if_exists_async(
+        self: &Arc<Self>,
+        task: DownloadTask,
+    ) -> Result<bool, String> {
+        let db = Arc::clone(self);
+        tokio::task::spawn_blocking(move || db.update_task_if_exists(&task))
+            .await
+            .map_err(|e| format!("Database update task panicked: {e}"))?
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])
@@ -291,17 +312,51 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))
 }
 
-fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Result<(), String> {
-    let completed_at = if task.status == DownloadStatus::Completed {
-        Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs().to_string())
-                .unwrap_or_else(|_| "0".to_string()),
+fn completed_at_for_task(task: &DownloadTask) -> Option<String> {
+    if task.status != DownloadStatus::Completed {
+        return None;
+    }
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_string()),
+    )
+}
+
+fn replace_segments_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task: &DownloadTask,
+) -> Result<(), String> {
+    tx.execute("DELETE FROM segments WHERE download_id = ?1", params![&task.id])
+        .map_err(|e| format!("Failed to clear old segments: {e}"))?;
+
+    let mut seg_stmt = tx
+        .prepare(
+            "INSERT INTO segments (
+                download_id, segment_index, start_byte, end_byte, current_byte, status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
-    } else {
-        None
-    };
+        .map_err(|e| format!("Failed to prepare segment insert: {e}"))?;
+
+    for seg in &task.segments {
+        seg_stmt
+            .execute(params![
+                &task.id,
+                seg.index as i64,
+                seg.start_byte as i64,
+                seg.end_byte as i64,
+                seg.downloaded_bytes as i64,
+                status_to_str(seg.status),
+            ])
+            .map_err(|e| format!("Failed to insert segment row: {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Result<(), String> {
+    let completed_at = completed_at_for_task(task);
 
     tx.execute(
         "INSERT INTO downloads (
@@ -346,31 +401,59 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
     )
     .map_err(|e| format!("Failed to upsert download row: {e}"))?;
 
-    tx.execute("DELETE FROM segments WHERE download_id = ?1", params![&task.id])
-        .map_err(|e| format!("Failed to clear old segments: {e}"))?;
+    replace_segments_in_tx(tx, task)
+}
 
-    let mut seg_stmt = tx
-        .prepare(
-            "INSERT INTO segments (
-                download_id, segment_index, start_byte, end_byte, current_byte, status
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .map_err(|e| format!("Failed to prepare segment insert: {e}"))?;
+fn update_task_if_exists_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task: &DownloadTask,
+) -> Result<bool, String> {
+    let completed_at = completed_at_for_task(task);
 
-    for seg in &task.segments {
-        seg_stmt
-            .execute(params![
+    let updated_rows = tx
+        .execute(
+            "UPDATE downloads SET
+                url = ?2,
+                final_url = ?3,
+                filename = ?4,
+                save_dir = ?5,
+                category = ?6,
+                total_bytes = ?7,
+                downloaded_bytes = ?8,
+                status = ?9,
+                supports_ranges = ?10,
+                etag = ?11,
+                last_modified = ?12,
+                connections = ?13,
+                error_message = ?14,
+                completed_at = COALESCE(?15, completed_at)
+             WHERE id = ?1",
+            params![
                 &task.id,
-                seg.index as i64,
-                seg.start_byte as i64,
-                seg.end_byte as i64,
-                seg.downloaded_bytes as i64,
-                status_to_str(seg.status),
-            ])
-            .map_err(|e| format!("Failed to insert segment row: {e}"))?;
+                &task.url,
+                Option::<&str>::None,
+                &task.filename,
+                &task.save_dir,
+                category_to_str(task.category),
+                task.total_bytes.map(|v| v as i64),
+                task.downloaded_bytes as i64,
+                status_to_str(task.status),
+                i64::from(task.supports_ranges),
+                task.etag.as_deref(),
+                task.last_modified.as_deref(),
+                task.connections as i64,
+                task.error_message.as_deref(),
+                completed_at.as_deref(),
+            ],
+        )
+        .map_err(|e| format!("Failed to update download row: {e}"))?;
+
+    if updated_rows == 0 {
+        return Ok(false);
     }
 
-    Ok(())
+    replace_segments_in_tx(tx, task)?;
+    Ok(true)
 }
 
 fn status_to_str(status: DownloadStatus) -> &'static str {
@@ -504,5 +587,24 @@ mod tests {
         let _ = std::fs::remove_file(&temp_db);
         let _ = std::fs::remove_file(format!("{}-wal", temp_db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", temp_db.display()));
+    }
+
+    #[test]
+    fn update_task_if_exists_does_not_resurrect_deleted_task() {
+        let db = Database::open_in_memory().unwrap();
+        let mut task = sample_task("dl-race", DownloadStatus::Downloading);
+        db.upsert_task(&task).unwrap();
+
+        task.downloaded_bytes = 1024;
+        assert!(db.update_task_if_exists(&task).unwrap());
+        assert_eq!(db.load_tasks_and_recover().unwrap()[0].downloaded_bytes, 1024);
+
+        db.delete_task("dl-race").unwrap();
+        assert!(db.load_tasks_and_recover().unwrap().is_empty());
+
+        task.downloaded_bytes = 2048;
+        task.status = DownloadStatus::Completed;
+        assert!(!db.update_task_if_exists(&task).unwrap());
+        assert!(db.load_tasks_and_recover().unwrap().is_empty());
     }
 }

@@ -181,7 +181,7 @@ pub async fn resume_download_by_id(
         try_mark_task_for_resume(&mut tasks, &id)
     };
     if let Some(task) = queued_task {
-        let _ = state.db.upsert_task_async(task).await;
+        let _ = state.db.update_task_if_exists_async(task).await;
         spawn_download_task(app, state, id);
         return Ok(true);
     }

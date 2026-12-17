@@ -86,9 +86,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 4. Phase 3 Follow-up Issues
 
-- `[TODO]` **Prevent in-flight SQLite checkpoints from resurrecting deleted downloads (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
-  - The 150 ms ticker (`DB_CHECKPOINT_TICKS`) and `run_download` currently call `upsert_task_async` (`INSERT ... ON CONFLICT DO UPDATE`). If `remove_download_by_id` deletes a task between snapshot clone and DB write, the in-flight upsert can re-insert the deleted row.
-  - Restrict `INSERT` to `create_and_enqueue_download` and use an `UPDATE downloads ... WHERE id = ?1` helper (`update_task_if_exists_async`) for checkpoints and status updates so deleted tasks are never re-inserted.
+- `[DONE]` **Prevent in-flight SQLite checkpoints from resurrecting deleted downloads (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
+  - Added `update_task_if_exists` / `update_task_if_exists_async` (`UPDATE downloads ... WHERE id = ?1`, skipping segment replacement when `0` rows match) and shared `replace_segments_in_tx` / `completed_at_for_task` helpers in `sqlite.rs`.
+  - Kept `upsert_task_async` for initial creation in `create_and_enqueue_download` and switched `resume_download_by_id`, `run_download`, and the 150 ms ticker checkpoints to `update_task_if_exists_async` (with unit test `update_task_if_exists_does_not_resurrect_deleted_task`).
 
 - `[TODO]` **Wait for worker shutdown before deleting `.part` files on active removal (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
   - `remove_download_by_id(..., delete_file: true)` signals `cancel_tokens` and immediately retries deletion for 500 ms (`remove_file_with_retry`) without awaiting `PositionalFile` handle release, which can leave an orphaned `.part` file on Windows if a flush takes longer than 500 ms.
