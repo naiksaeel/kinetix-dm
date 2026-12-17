@@ -50,8 +50,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 2. Doc & Spec Mismatches
 
-- `[DONE]` **Implement missing keyboard shortcuts (`src/App.tsx`, `src/utils/keyboardShortcuts.ts`, `docs/UI_COMPONENT_MAP.md`)**
-  - Added `resolveWorkbenchShortcut` and `isAddUrlShortcut` in `src/utils/keyboardShortcuts.ts` (with unit tests in `tests/keyboardShortcuts.test.ts`) and wired `Ctrl+N` (Add URL), `Delete` (open `RemoveDownloadModal` for selected download), `Space` (pause/resume selected download), and `Escape` (fallback modal close) in `src/App.tsx`, guarding against open modals/menus, key repeats, editable inputs, and focused interactive controls.
+- `[DONE]` **Implement missing keyboard shortcuts (`src/App.tsx`, `src/hooks/useWorkbenchShortcuts.ts`, `src/utils/keyboardShortcuts.ts`, `docs/UI_COMPONENT_MAP.md`)**
+  - Added `resolveWorkbenchShortcut` and `isAddUrlShortcut` in `src/utils/keyboardShortcuts.ts` (with unit tests in `tests/keyboardShortcuts.test.ts`) and extracted `useWorkbenchShortcuts` in `src/hooks/useWorkbenchShortcuts.ts` wired from `src/App.tsx` for `Ctrl+N` (Add URL), `Delete` (open `RemoveDownloadModal` for selected download), `Space` (pause/resume selected download), and `Escape` (fallback modal close), guarding against open modals/menus, key repeats, editable inputs, and focused interactive controls.
 
 - `[DONE]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`, `src/utils/settingsForm.ts`)**
   - Added string-backed form state and validation/clamping helpers in `src/utils/settingsForm.ts` (with unit tests in `tests/settingsForm.test.ts`) so `defaultConnections` (`1..16`) and `maxConcurrentDownloads` (`1..10`) can be cleared freely and clamped cleanly on blur/submit instead of snapping back via `|| 8` / `|| 3`.
