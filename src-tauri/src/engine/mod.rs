@@ -208,14 +208,36 @@ impl Drop for TaskDoneGuard {
     }
 }
 
-pub async fn spawn_download_task(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
+async fn remove_cancel_token_if_run(state: &AppState, id: &str, run_id: u64) {
+    let mut tokens = state.cancel_tokens.write().await;
+    if tokens
+        .get(id)
+        .is_some_and(|control| control.run_id == run_id)
+    {
+        tokens.remove(id);
+    }
+}
+
+pub async fn spawn_download_task(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+    id: String,
+    run_id: u64,
+) {
+    if !state.is_current_run(&id, run_id) {
+        return;
+    }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
     {
         let mut tokens = state.cancel_tokens.write().await;
+        if !state.is_current_run(&id, run_id) {
+            return;
+        }
         tokens.insert(
             id.clone(),
             ActiveTaskControl {
+                run_id,
                 cancel_tx,
                 done_rx,
             },
@@ -224,7 +246,7 @@ pub async fn spawn_download_task(app: Option<AppHandle>, state: Arc<AppState>, i
 
     tauri::async_runtime::spawn(async move {
         let _done_guard = TaskDoneGuard(done_tx);
-        run_download_with_control(app, state, id, cancel_rx).await;
+        run_download_with_control(app, state, id, run_id, cancel_rx).await;
     });
 }
 
@@ -274,6 +296,7 @@ async fn run_download_with_control(
     app: Option<AppHandle>,
     state: Arc<AppState>,
     id: String,
+    run_id: u64,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut restarted_on_change = false;
@@ -286,8 +309,8 @@ async fn run_download_with_control(
         let resume_meta = {
             let tasks = state.tasks.read().await;
             let Some(task) = tasks.iter().find(|t| t.id == id) else {
-                let mut tokens = state.cancel_tokens.write().await;
-                tokens.remove(&id);
+                drop(tasks);
+                remove_cancel_token_if_run(&state, &id, run_id).await;
                 return;
             };
             let has_progress = task.downloaded_bytes > 0
@@ -332,8 +355,8 @@ async fn run_download_with_control(
         let task_snapshot = {
             let mut tasks = state.tasks.write().await;
             let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
-                let mut tokens = state.cancel_tokens.write().await;
-                tokens.remove(&id);
+                drop(tasks);
+                remove_cancel_token_if_run(&state, &id, run_id).await;
                 return;
             };
 
@@ -387,11 +410,6 @@ async fn run_download_with_control(
         }
     };
 
-    {
-        let mut tokens = state.cancel_tokens.write().await;
-        tokens.remove(&id);
-    }
-
     let paused = *cancel_rx.borrow();
     let final_snapshot = {
         let mut tasks = state.tasks.write().await;
@@ -429,9 +447,14 @@ async fn run_download_with_control(
     };
 
     if let Some(task) = final_snapshot {
-        let _ = state.db.update_task_if_exists_async(task.clone()).await;
-        emit_task(app.as_ref(), &task);
+        // Skip SQLite/UI finalization if a newer resume run already claimed this task ID.
+        if state.is_current_run(&id, run_id) {
+            let _ = state.db.update_task_if_exists_async(task.clone()).await;
+            emit_task(app.as_ref(), &task);
+        }
     }
+
+    remove_cancel_token_if_run(&state, &id, run_id).await;
 }
 
 struct PositionalFile {
@@ -1475,11 +1498,14 @@ mod tests {
         apply_reprobe_reset, build_segments, compute_retry_delay, if_range_validator,
         is_part_file_valid_for_resume, is_retryable_status, mark_task_completed,
         parse_content_disposition_filename, parse_retry_after_seconds, percent_decode,
-        reset_task_progress, sanitize_filename, supports_ranged_resume,
+        remove_cancel_token_if_run, reset_task_progress, sanitize_filename, supports_ranged_resume,
         validate_segment_response_status, write_vec_at_offset, ConnectionQueue, PositionalFile,
         ProbeResult, TransferProgress,
     };
-    use crate::models::{DownloadStatus, DownloadTask, FileCategory};
+    use crate::models::{
+        ActiveTaskControl, AppState, DownloadStatus, DownloadTask, FileCategory,
+    };
+    use tokio::sync::watch;
     use reqwest::header::HeaderValue;
     use reqwest::StatusCode;
     use std::sync::Arc;
@@ -1810,5 +1836,59 @@ mod tests {
         assert_eq!(task.connections, 8);
         assert_eq!(task.segments.len(), 8);
         assert_eq!(task.requested_connections, Some(8));
+    }
+
+    #[tokio::test]
+    async fn stale_run_guard_protects_newer_run_tokens_and_state() {
+        let state = AppState::new();
+        let run_1 = state.claim_run_id("dl-race");
+        let (tx1, _rx1) = watch::channel(false);
+        let (_dtx1, drx1) = watch::channel(false);
+        {
+            let mut tokens = state.cancel_tokens.write().await;
+            tokens.insert(
+                "dl-race".to_string(),
+                ActiveTaskControl {
+                    run_id: run_1,
+                    cancel_tx: tx1,
+                    done_rx: drx1,
+                },
+            );
+        }
+
+        let run_2 = state.claim_run_id("dl-race");
+        assert!(!state.is_current_run("dl-race", run_1));
+        assert!(state.is_current_run("dl-race", run_2));
+
+        let (tx2, _rx2) = watch::channel(false);
+        let (_dtx2, drx2) = watch::channel(false);
+        {
+            let mut tokens = state.cancel_tokens.write().await;
+            tokens.insert(
+                "dl-race".to_string(),
+                ActiveTaskControl {
+                    run_id: run_2,
+                    cancel_tx: tx2,
+                    done_rx: drx2,
+                },
+            );
+        }
+
+        remove_cancel_token_if_run(&state, "dl-race", run_1).await;
+        assert_eq!(
+            state
+                .cancel_tokens
+                .read()
+                .await
+                .get("dl-race")
+                .map(|c| c.run_id),
+            Some(run_2)
+        );
+
+        remove_cancel_token_if_run(&state, "dl-race", run_2).await;
+        assert!(!state.cancel_tokens.read().await.contains_key("dl-race"));
+
+        state.clear_run_id("dl-race");
+        assert!(!state.is_current_run("dl-race", run_2));
     }
 }

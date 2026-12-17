@@ -106,7 +106,7 @@ pub async fn create_and_enqueue_download(
         .map(|d| d.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string());
 
-    let task = {
+    let (task, run_id) = {
         let mut tasks = state.tasks.write().await;
         let filename = allocate_unique_filename(&save_dir, &base_filename, &tasks);
         let task = DownloadTask {
@@ -130,11 +130,12 @@ pub async fn create_and_enqueue_download(
             created_at,
         };
         tasks.insert(0, task.clone());
-        task
+        let run_id = state.claim_run_id(&id);
+        (task, run_id)
     };
 
     state.db.upsert_task_async(task.clone()).await?;
-    spawn_download_task(app, state, id).await;
+    spawn_download_task(app, state, id, run_id).await;
     Ok(task)
 }
 
@@ -177,13 +178,29 @@ pub async fn resume_download_by_id(
     state: Arc<AppState>,
     id: String,
 ) -> Result<bool, String> {
-    let queued_task = {
+    let resume_plan = {
         let mut tasks = state.tasks.write().await;
-        try_mark_task_for_resume(&mut tasks, &id)
+        try_mark_task_for_resume(&mut tasks, &id).map(|task| {
+            let run_id = state.claim_run_id(&id);
+            (task, run_id)
+        })
     };
-    if let Some(task) = queued_task {
+    if let Some((task, run_id)) = resume_plan {
+        let prior_done_rx = {
+            let tokens = state.cancel_tokens.read().await;
+            tokens
+                .get(&id)
+                .filter(|control| control.run_id != run_id)
+                .map(|control| control.done_rx.clone())
+        };
+        if let Some(mut done_rx) = prior_done_rx {
+            wait_for_task_shutdown(&mut done_rx).await;
+        }
+        if !state.is_current_run(&id, run_id) {
+            return Ok(false);
+        }
         let _ = state.db.update_task_if_exists_async(task).await;
-        spawn_download_task(app, state, id).await;
+        spawn_download_task(app, state, id, run_id).await;
         return Ok(true);
     }
     Ok(false)
@@ -225,6 +242,8 @@ pub async fn remove_download_by_id(
             control.done_rx.clone()
         })
     };
+
+    state.clear_run_id(id);
 
     let removed = {
         let mut tasks = state.tasks.write().await;

@@ -122,6 +122,7 @@ impl Default for AppSettings {
 
 #[derive(Clone)]
 pub struct ActiveTaskControl {
+    pub run_id: u64,
     pub cancel_tx: watch::Sender<bool>,
     pub done_rx: watch::Receiver<bool>,
 }
@@ -133,6 +134,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub db: Arc<Database>,
     next_id: AtomicU64,
+    next_run_id: AtomicU64,
+    latest_run_ids: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -156,6 +159,8 @@ impl AppState {
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(1),
+            next_run_id: AtomicU64::new(1),
+            latest_run_ids: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -170,7 +175,40 @@ impl AppState {
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(initial_seq),
+            next_run_id: AtomicU64::new(1),
+            latest_run_ids: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Assigns a monotonically increasing run ID as the active generation for a task.
+    pub fn claim_run_id(&self, id: &str) -> u64 {
+        let run_id = self
+            .next_run_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut runs = self
+            .latest_run_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.insert(id.to_string(), run_id);
+        run_id
+    }
+
+    /// Returns true when `run_id` still matches the latest run claimed for `id`.
+    pub fn is_current_run(&self, id: &str, run_id: u64) -> bool {
+        let runs = self
+            .latest_run_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.get(id).copied() == Some(run_id)
+    }
+
+    /// Clears the tracked run ID when a download task is removed.
+    pub fn clear_run_id(&self, id: &str) {
+        let mut runs = self
+            .latest_run_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.remove(id);
     }
 
     pub fn next_task_id(&self) -> String {

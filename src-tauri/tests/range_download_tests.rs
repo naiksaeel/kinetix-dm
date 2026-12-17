@@ -650,3 +650,72 @@ async fn empty_ranged_file_completes_without_range_416() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_pause_then_resume_does_not_overwrite_with_stale_paused_status() {
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    mock.chunk_delay = Some(Duration::from_millis(15));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("rapid_pause_resume");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/rapid.bin"),
+            filename: Some("rapid.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let _ = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        t.downloaded_bytes > 0
+    })
+    .await;
+
+    pause_download_by_id(&state, &created.id).await.unwrap();
+    let paused = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        t.status == DownloadStatus::Paused
+    })
+    .await;
+    assert_eq!(paused.status, DownloadStatus::Paused);
+
+    // Trigger resume immediately as Paused is observed, racing with exiting worker cleanup.
+    let resumed = resume_download_by_id(None, Arc::clone(&state), created.id.clone())
+        .await
+        .unwrap();
+    assert!(resumed);
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("rapid.bin")).await.unwrap(),
+        payload
+    );
+
+    let persisted = db.load_tasks_and_recover().unwrap();
+    let saved = persisted.iter().find(|t| t.id == created.id).unwrap();
+    assert_eq!(saved.status, DownloadStatus::Completed);
+    assert_eq!(saved.downloaded_bytes as usize, payload.len());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -14,6 +14,13 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Avoid sending `Range: bytes=0-0` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
   - `execute_transfer` now sets `supports_ranges = task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)`.
 
+- `[TODO]` **Handle validator-drop edge cases & explicit loop-top cancel check (`src-tauri/src/engine/mod.rs`)**
+  - `remote_resource_changed` only flags ETag changes when both old and new probes return `Some(etag)`; if a server stops returning an ETag or serves only a weak ETag (`W/"..."`) without `Last-Modified`, mid-transfer changes won't be detected by `If-Range`.
+  - Add an explicit `if *cancel_rx.borrow()` check at the top of the `stream.next()` loop in `attempt_segment_transfer`.
+
+- `[TODO]` **Surface SQLite startup fallback errors in the UI (`src-tauri/src/lib.rs`)**
+  - If `Database::open_path` fails on startup, `lib.rs` logs via `eprintln!` and falls back to an in-memory DB without surfacing a warning banner to the frontend.
+
 ---
 
 ## 2. Frontend UX & Polish
@@ -24,3 +31,10 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[TODO]` **Finish UI token/constant cleanup and fractional `MB/s` unit preservation (`src/components/modals/DownloadCompleteModal.tsx`, `src/components/downloads/SegmentInspector.tsx`, `src/utils/settingsForm.ts`)**
   - Replace hardcoded `text-emerald-400` in `DownloadCompleteModal.tsx` with `text-status-done`, and replace raw `"completed"` / `"error"` string literals in `SegmentInspector.tsx` with `DOWNLOAD_STATUS`.
   - Optionally preserve fractional `MB/s` units (e.g., `1.5 MB/s`) in `createSettingsFormValues` instead of reopening as `KB/s`.
+
+---
+
+## 3. Documentation Sync
+
+- `[TODO]` **Document `requested_connections` column in `docs/ARCHITECTURE.md` (`docs/ARCHITECTURE.md`)**
+  - Add `requested_connections` to the `downloads` table schema list in Section 4 to match `src-tauri/src/db/sqlite.rs`.
