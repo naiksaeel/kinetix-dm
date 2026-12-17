@@ -94,8 +94,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - Replaced bare `watch::Sender<bool>` entries in `AppState::cancel_tokens` with `ActiveTaskControl { cancel_tx, done_rx }`, registered prior to spawning `run_download_with_control` and signaled via an RAII `TaskDoneGuard` after `execute_transfer` drops `PositionalFile`.
   - Raced `probe_url_cancellable` and `req.send()` against `cancel_rx`/`abort_rx`, and updated `remove_download_by_id(..., delete_file: true)` to await `wait_for_task_shutdown` (up to 5 s) before deleting `.part` and final files (with integration test).
 
-- `[TODO]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
-  - Update `supports_ranged_resume` to check `task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)` to match `execute_transfer`.
+- `[DONE]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
+  - Updated `supports_ranged_resume` to require `task.total_bytes.is_some_and(|total| total > 0)` and reused it in `execute_transfer`, ensuring 0-byte files download via plain `GET` without sending `Range` (with unit assertions and `empty_ranged_file_completes_without_range_416` integration test).
 
 - `[TODO]` **Preserve requested `connections` across `apply_reprobe_reset` (`src-tauri/src/engine/mod.rs`)**
   - `apply_reprobe_reset` overwrites `task.connections = task.segments.len()`, permanently lowering the requested connection count if an intermediate probe returns single-stream metadata.

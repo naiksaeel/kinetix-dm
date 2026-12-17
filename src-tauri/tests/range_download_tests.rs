@@ -185,6 +185,11 @@ async fn handle_connection(
 
     if supports_ranges && if_range_matches {
         if let Some(range_val) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
+            if total == 0 {
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).await?;
+                return Ok(());
+            }
             if let Some((start_s, end_s)) = range_val.split_once('-') {
                 let start = start_s.parse::<usize>().unwrap_or(0);
                 let end = if end_s.is_empty() {
@@ -600,6 +605,48 @@ async fn active_removal_waits_for_worker_shutdown_and_deletes_part_file() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!part_path.exists());
     assert!(db.load_tasks_and_recover().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_ranged_file_completes_without_range_416() {
+    let server_state = Arc::new(RwLock::new(MockServerState::new(Vec::new())));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("empty_file");
+    let state = Arc::new(AppState::new());
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/empty.txt"),
+            filename: Some("empty.txt".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert_eq!(completed.total_bytes, Some(0));
+    assert_eq!(completed.downloaded_bytes, 0);
+    assert!(tokio::fs::read(temp_dir.join("empty.txt")).await.unwrap().is_empty());
+
+    let logged = server_state.read().await.requests.lock().unwrap().clone();
+    assert!(logged.iter().any(|r| r.method == "GET" && r.range.is_none()));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -660,7 +660,7 @@ async fn execute_transfer(
 
     let (abort_tx, abort_rx) = watch::channel(false);
     let queue = Arc::new(ConnectionQueue::new(task.connections.max(1)));
-    let supports_ranges = task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0);
+    let supports_ranges = supports_ranged_resume(task);
     let if_range = if supports_ranges {
         if_range_validator(task.etag.as_deref(), task.last_modified.as_deref()).map(ToString::to_string)
     } else {
@@ -1380,7 +1380,7 @@ async fn is_part_file_valid_for_resume(part_path: &Path, expected_total: u64) ->
 }
 
 fn supports_ranged_resume(task: &DownloadTask) -> bool {
-    task.supports_ranges && task.total_bytes.is_some()
+    task.supports_ranges && task.total_bytes.is_some_and(|total| total > 0)
 }
 
 fn reset_task_progress(task: &mut DownloadTask) {
@@ -1591,6 +1591,14 @@ mod tests {
         };
 
         assert!(!supports_ranged_resume(&task));
+        task.supports_ranges = true;
+        task.total_bytes = Some(0);
+        assert!(!supports_ranged_resume(&task));
+        task.total_bytes = Some(1);
+        assert!(supports_ranged_resume(&task));
+
+        task.supports_ranges = false;
+        task.total_bytes = Some(1024);
         reset_task_progress(&mut task);
 
         assert_eq!(task.downloaded_bytes, 0);
