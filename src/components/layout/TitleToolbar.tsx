@@ -92,7 +92,12 @@ export function TitleToolbar({
         </div>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button size="icon-sm" variant="outline" onClick={onSettingsClick}>
+            <Button
+              size="icon-sm"
+              variant="outline"
+              aria-label="Settings"
+              onClick={onSettingsClick}
+            >
               <Settings className="size-4" />
             </Button>
           </TooltipTrigger>

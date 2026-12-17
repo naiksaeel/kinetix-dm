@@ -1,23 +1,65 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::engine::{build_segments, probe_url, spawn_download_task};
+use crate::engine::{
+    build_segments, part_file_path, probe_url, sanitize_filename, spawn_download_task,
+    split_filename_stem_ext,
+};
 use crate::models::{AddDownloadRequest, AppState, DownloadStatus, DownloadTask, FileCategory};
 
-fn infer_filename(url_str: &str, requested: Option<&str>) -> String {
+fn resolve_download_filename(url_str: &str, requested: Option<&str>, probed: Option<&str>) -> String {
     if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        return name.to_string();
+        return sanitize_filename(name);
+    }
+    if let Some(name) = probed.map(str::trim).filter(|s| !s.is_empty()) {
+        return sanitize_filename(name);
     }
     if let Ok(parsed) = Url::parse(url_str) {
         if let Some(segments) = parsed.path_segments() {
-            if let Some(last) = segments.last().filter(|s| !s.is_empty()) {
-                return last.to_string();
+            if let Some(last) = segments.rev().find(|s| !s.trim().is_empty()) {
+                return sanitize_filename(last);
             }
         }
     }
     "download.bin".to_string()
+}
+
+fn allocate_unique_filename(
+    save_dir: &str,
+    desired: &str,
+    existing_tasks: &[DownloadTask],
+) -> String {
+    let dir_path = Path::new(save_dir);
+    let is_taken = |candidate: &str| -> bool {
+        let in_tasks = existing_tasks.iter().any(|t| {
+            t.status != DownloadStatus::Completed
+                && t.save_dir.eq_ignore_ascii_case(save_dir)
+                && t.filename.eq_ignore_ascii_case(candidate)
+        });
+        in_tasks
+            || dir_path.join(candidate).exists()
+            || part_file_path(save_dir, candidate).exists()
+    };
+
+    if !is_taken(desired) {
+        return desired.to_string();
+    }
+
+    let (stem, ext) = split_filename_stem_ext(desired);
+    for idx in 1u32..10_000 {
+        let candidate = match ext {
+            Some(ext) => format!("{stem} ({idx}).{ext}"),
+            None => format!("{stem} ({idx})"),
+        };
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+
+    desired.to_string()
 }
 
 #[tauri::command]
@@ -38,7 +80,6 @@ pub async fn add_download(
     }
 
     let settings = state.settings.read().await.clone();
-    let filename = infer_filename(parsed.as_str(), request.filename.as_deref());
     let save_dir = request
         .save_dir
         .as_deref()
@@ -52,6 +93,11 @@ pub async fn add_download(
         .clamp(1, 16);
 
     let probe = probe_url(&state.client, parsed.as_str()).await?;
+    let base_filename = resolve_download_filename(
+        parsed.as_str(),
+        request.filename.as_deref(),
+        probe.suggested_filename.as_deref(),
+    );
     let segments = build_segments(probe.total_bytes, requested_conns, probe.supports_ranges);
     let connections = segments.len();
 
@@ -61,28 +107,29 @@ pub async fn add_download(
         .map(|d| d.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string());
 
-    let task = DownloadTask {
-        id: id.clone(),
-        url: parsed.to_string(),
-        filename: filename.clone(),
-        save_dir,
-        category: FileCategory::from_filename(&filename),
-        total_bytes: probe.total_bytes,
-        downloaded_bytes: 0,
-        speed_bps: 0.0,
-        eta_seconds: None,
-        status: DownloadStatus::Queued,
-        supports_ranges: probe.supports_ranges,
-        connections,
-        segments,
-        error_message: None,
-        created_at,
-    };
-
-    {
+    let task = {
         let mut tasks = state.tasks.write().await;
+        let filename = allocate_unique_filename(&save_dir, &base_filename, &tasks);
+        let task = DownloadTask {
+            id: id.clone(),
+            url: parsed.to_string(),
+            filename: filename.clone(),
+            save_dir,
+            category: FileCategory::from_filename(&filename),
+            total_bytes: probe.total_bytes,
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Queued,
+            supports_ranges: probe.supports_ranges,
+            connections,
+            segments,
+            error_message: None,
+            created_at,
+        };
         tasks.insert(0, task.clone());
-    }
+        task
+    };
 
     spawn_download_task(app, Arc::clone(state.inner()), id);
     Ok(task)
@@ -100,6 +147,18 @@ pub async fn pause_download(
     Ok(())
 }
 
+fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> bool {
+    let Some(task) = tasks
+        .iter_mut()
+        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
+    else {
+        return false;
+    };
+    task.status = DownloadStatus::Queued;
+    task.error_message = None;
+    true
+}
+
 #[tauri::command]
 pub async fn resume_download(
     app: AppHandle,
@@ -107,12 +166,8 @@ pub async fn resume_download(
     id: String,
 ) -> Result<(), String> {
     let can_resume = {
-        let tasks = state.tasks.read().await;
-        tasks
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
-            .unwrap_or(false)
+        let mut tasks = state.tasks.write().await;
+        try_mark_task_for_resume(&mut tasks, &id)
     };
     if can_resume {
         spawn_download_task(app, Arc::clone(state.inner()), id);
@@ -142,11 +197,150 @@ pub async fn remove_download(
     if delete_file {
         if let Some(task) = removed {
             let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
-            let part_path = PathBuf::from(format!("{}.part", final_path.display()));
-            let _ = tokio::fs::remove_file(part_path).await;
-            let _ = tokio::fs::remove_file(final_path).await;
+            let part_path = part_file_path(&task.save_dir, &task.filename);
+            remove_file_with_retry(&part_path).await;
+            remove_file_with_retry(&final_path).await;
         }
     }
 
     Ok(())
+}
+
+async fn remove_file_with_retry(path: &Path) {
+    for _ in 0..10 {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}
+
+fn resolve_save_dir(save_dir: &str) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(save_dir.trim());
+    if dir.is_absolute() {
+        Ok(dir)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .map_err(|e| format!("Cannot resolve directory: {e}"))
+    }
+}
+
+#[tauri::command]
+pub async fn open_download_folder(
+    app: AppHandle,
+    save_dir: String,
+    filename: Option<String>,
+) -> Result<(), String> {
+    let abs_dir = resolve_save_dir(&save_dir)?;
+
+    if let Some(name) = filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let file_path = abs_dir.join(name);
+        if file_path.exists() {
+            return app
+                .opener()
+                .reveal_item_in_dir(&file_path)
+                .map_err(|e| format!("Failed to reveal file in folder: {e}"));
+        }
+    }
+
+    app.opener()
+        .open_path(abs_dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed to open folder: {e}"))
+}
+
+#[tauri::command]
+pub async fn open_downloaded_file(
+    app: AppHandle,
+    save_dir: String,
+    filename: String,
+) -> Result<(), String> {
+    let abs_dir = resolve_save_dir(&save_dir)?;
+    let file_path = abs_dir.join(filename.trim());
+    app.opener()
+        .open_path(file_path.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed to open file: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allocate_unique_filename, resolve_download_filename, try_mark_task_for_resume};
+    use crate::models::{DownloadStatus, DownloadTask, FileCategory};
+
+    #[test]
+    fn resolve_filename_prefers_requested_then_probed_then_decoded_url() {
+        assert_eq!(
+            resolve_download_filename(
+                "https://example.com/a%20b.zip",
+                Some("../custom:name.zip"),
+                Some("server.zip")
+            ),
+            "custom_name.zip"
+        );
+        assert_eq!(
+            resolve_download_filename(
+                "https://example.com/a%20b.zip",
+                None,
+                Some("server%20file.zip")
+            ),
+            "server file.zip"
+        );
+        assert_eq!(
+            resolve_download_filename("https://example.com/path/my%20archive.tar.gz?dl=1", None, None),
+            "my archive.tar.gz"
+        );
+    }
+
+    #[test]
+    fn allocate_unique_filename_avoids_colliding_with_active_tasks() {
+        let existing = vec![DownloadTask {
+            id: "dl-1".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "nonexistent_test_dir_kinetix".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 8,
+            segments: vec![],
+            error_message: None,
+            created_at: "0".to_string(),
+        }];
+
+        assert_eq!(
+            allocate_unique_filename("nonexistent_test_dir_kinetix", "Archive.zip", &existing),
+            "Archive (1).zip"
+        );
+    }
+
+    #[test]
+    fn try_mark_task_for_resume_prevents_double_spawn() {
+        let mut tasks = vec![DownloadTask {
+            id: "dl-1".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Paused,
+            supports_ranges: true,
+            connections: 8,
+            segments: vec![],
+            error_message: Some("previous error".to_string()),
+            created_at: "0".to_string(),
+        }];
+
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert_eq!(tasks[0].status, DownloadStatus::Queued);
+        assert_eq!(tasks[0].error_message, None);
+        assert!(!try_mark_task_for_resume(&mut tasks, "dl-1"));
+    }
 }

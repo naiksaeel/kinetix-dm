@@ -55,6 +55,14 @@ KinetixDM/
 - [Rust toolchain](https://rustup.rs/) (`rustc`, `cargo`)
 - Microsoft C++ Build Tools (MSVC) and Edge WebView2 (included on Windows 10/11)
 
+### Recommended VS Code Extensions
+VS Code will prompt you to install these automatically via [`.vscode/extensions.json`](./.vscode/extensions.json):
+- **Tauri** (`tauri-apps.tauri-vscode`)
+- **rust-analyzer** (`rust-lang.rust-analyzer`)
+- **Even Better TOML** (`tamasfe.even-better-toml`)
+- **CodeLLDB** (`vadimcn.vscode-lldb`)
+- **Tailwind CSS IntelliSense** (`bradlc.vscode-tailwindcss`)
+
 ### Run & Build
 
 > **PowerShell tip:** If `.ps1` script execution is restricted, use `npm.cmd` and `npx.cmd`.

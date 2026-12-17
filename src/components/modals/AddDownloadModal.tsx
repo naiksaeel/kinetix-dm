@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,7 +10,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { tauriApi } from "@/services/tauriApi";
 import type { AddDownloadRequest } from "@/types/download";
+import { formatError } from "@/utils/format";
+import { CONNECTIONS_BOUNDS, parseBoundedInteger } from "@/utils/settingsForm";
 
 interface AddDownloadModalProps {
   open: boolean;
@@ -29,27 +33,72 @@ export function AddDownloadModal({
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
-  const [connections, setConnections] = useState(defaultConnections);
+  const [connectionsInput, setConnectionsInput] = useState(() =>
+    String(defaultConnections),
+  );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (open) {
+      setSaveDir(defaultSaveDir);
+      setConnectionsInput(String(defaultConnections));
+      setError(null);
+    }
+  }, [open, defaultSaveDir, defaultConnections]);
+
+  async function handleBrowseFolder() {
+    try {
+      const selected = await tauriApi.pickFolder(saveDir, "Select Save Folder");
+      if (selected) setSaveDir(selected);
+    } catch (err) {
+      setError(formatError(err));
+    }
+  }
+
+  function clampConnectionsOnBlur() {
+    const parsed = parseBoundedInteger(
+      connectionsInput,
+      CONNECTIONS_BOUNDS.MIN,
+      CONNECTIONS_BOUNDS.MAX,
+      "Connections",
+    );
+    if (parsed.ok) {
+      setConnectionsInput(String(parsed.value));
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!url.trim()) return;
+    const trimmedUrl = url.trim();
+    const hasEmptyUrl = trimmedUrl.length === 0;
+    if (hasEmptyUrl) return;
+
+    const parsedConnections = parseBoundedInteger(
+      connectionsInput,
+      CONNECTIONS_BOUNDS.MIN,
+      CONNECTIONS_BOUNDS.MAX,
+      "Connections",
+    );
+    if (!parsedConnections.ok) {
+      setError(parsedConnections.error);
+      return;
+    }
+
     setError(null);
     setSubmitting(true);
     try {
       await onSubmit({
-        url: url.trim(),
+        url: trimmedUrl,
         filename: filename.trim() || undefined,
         saveDir: saveDir.trim() || undefined,
-        connections,
+        connections: parsedConnections.value,
       });
       setUrl("");
       setFilename("");
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatError(err));
     } finally {
       setSubmitting(false);
     }
@@ -98,13 +147,27 @@ export function AddDownloadModal({
               <Label htmlFor="dl-dir" className="text-xs text-muted-foreground">
                 Save Folder
               </Label>
-              <Input
-                id="dl-dir"
-                type="text"
-                value={saveDir}
-                onChange={(e) => setSaveDir(e.target.value)}
-                className="h-8 text-xs"
-              />
+              <div className="flex items-center gap-1.5">
+                <Input
+                  id="dl-dir"
+                  type="text"
+                  value={saveDir}
+                  onChange={(e) => setSaveDir(e.target.value)}
+                  className="h-8 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleBrowseFolder()}
+                  aria-label="Browse save folder"
+                  title="Choose save folder"
+                  className="px-2.5 text-xs"
+                >
+                  <FolderOpen className="size-3.5" />
+                  <span>Browse</span>
+                </Button>
+              </div>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="dl-conn" className="text-xs text-muted-foreground">
@@ -113,10 +176,11 @@ export function AddDownloadModal({
               <Input
                 id="dl-conn"
                 type="number"
-                min={1}
-                max={16}
-                value={connections}
-                onChange={(e) => setConnections(Number(e.target.value) || 8)}
+                min={CONNECTIONS_BOUNDS.MIN}
+                max={CONNECTIONS_BOUNDS.MAX}
+                value={connectionsInput}
+                onChange={(e) => setConnectionsInput(e.target.value)}
+                onBlur={clampConnectionsOnBlur}
                 className="tabular h-8 text-xs"
               />
             </div>

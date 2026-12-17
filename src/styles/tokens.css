@@ -20,6 +20,10 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-status-done: var(--status-done);
+  --color-status-paused: var(--status-paused);
+  --color-status-error: var(--status-error);
+  --color-status-queued: var(--status-queued);
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
   --radius-lg: calc(var(--radius) + 2px);

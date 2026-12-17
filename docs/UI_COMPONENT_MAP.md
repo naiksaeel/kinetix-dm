@@ -37,9 +37,15 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/styles/tokens.css](../src/styles/tokens.css) | Tailwind v4 + Tokens | `@theme inline` + dark workbench CSS variables |
 | [src/lib/utils.ts](../src/lib/utils.ts) | Class Utility | `cn()` Tailwind class merger |
 | [src/types/download.ts](../src/types/download.ts) | Domain Types | `DownloadTask`, `DownloadStatus`, `SegmentProgress`, `AppSettings` |
-| [src/utils/format.ts](../src/utils/format.ts) | Formatting Helpers | `formatBytes`, `formatSpeed`, `formatEta` |
+| [src/utils/format.ts](../src/utils/format.ts) | Formatting Helpers | `formatBytes`, `formatSpeed`, `formatEta`, `formatError` |
+| [src/utils/downloadFilters.ts](../src/utils/downloadFilters.ts) | Task Helpers | `upsertTask`, `computeFilterCounts`, `filterTasks`, `computeTotalSpeedBps` |
+| [src/utils/keyboardShortcuts.ts](../src/utils/keyboardShortcuts.ts) | Shortcut Helpers | `resolveWorkbenchShortcut`, `isAddUrlShortcut` for global workbench keys |
+| [src/utils/settingsForm.ts](../src/utils/settingsForm.ts) | Settings Helpers | `createSettingsFormValues`, `parseSettingsForm`, `parseSpeedLimitBps` |
+| [src/hooks/useDownloadsWorkbench.ts](../src/hooks/useDownloadsWorkbench.ts) | Workbench Hook | Tauri IPC state, progress subscription, completion queue, and action handlers |
+| [src/hooks/useWorkbenchShortcuts.ts](../src/hooks/useWorkbenchShortcuts.ts) | Shortcut Hook | Global `window` keydown listener & modal/selection shortcut dispatch |
 | [src/services/tauriApi.ts](../src/services/tauriApi.ts) | IPC Client | Typed wrappers around `@tauri-apps/api/core` |
 | [src/components/layout/AppShell.tsx](../src/components/layout/AppShell.tsx) | `AppShell` | Grid shell binding toolbar, sidebar, main pane, drawer, status bar |
+| [src/components/layout/ErrorBanner.tsx](../src/components/layout/ErrorBanner.tsx) | `ErrorBanner` | Dismissible inline alert banner for IPC/action errors |
 | [src/components/layout/TitleToolbar.tsx](../src/components/layout/TitleToolbar.tsx) | `TitleToolbar` | Primary IDM action bar (`Button`, `Input`, `Tooltip`), settings trigger |
 | [src/components/layout/CategorySidebar.tsx](../src/components/layout/CategorySidebar.tsx) | `CategorySidebar` | Status + file-type filters with live item counts |
 | [src/components/layout/StatusBar.tsx](../src/components/layout/StatusBar.tsx) | `StatusBar` | Aggregate active count, total speed, global limit indicator |
@@ -47,6 +53,8 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/components/downloads/DownloadRow.tsx](../src/components/downloads/DownloadRow.tsx) | `DownloadRow` | Row `Progress`, `Badge`, `ContextMenu`, speed, ETA |
 | [src/components/downloads/SegmentInspector.tsx](../src/components/downloads/SegmentInspector.tsx) | `SegmentInspector` | Multi-segment `Progress` grid & selected download metadata |
 | [src/components/modals/AddDownloadModal.tsx](../src/components/modals/AddDownloadModal.tsx) | `AddDownloadModal` | `Dialog` form for URL, save path, filename, connection count |
+| [src/components/modals/DownloadCompleteModal.tsx](../src/components/modals/DownloadCompleteModal.tsx) | `DownloadCompleteModal` | `Dialog` summary when a download completes with clickable destination folder |
+| [src/components/modals/RemoveDownloadModal.tsx](../src/components/modals/RemoveDownloadModal.tsx) | `RemoveDownloadModal` | `Dialog` confirmation to remove a download and optionally delete its disk/part file |
 | [src/components/modals/SettingsModal.tsx](../src/components/modals/SettingsModal.tsx) | `SettingsModal` | `Dialog` + `Switch` controls for concurrency, connections, tray/clipboard |
 
 ## 3. UI Design Rules (For Prompts)

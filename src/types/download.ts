@@ -1,9 +1,13 @@
+export const DOWNLOAD_STATUS = {
+  QUEUED: "queued",
+  DOWNLOADING: "downloading",
+  PAUSED: "paused",
+  COMPLETED: "completed",
+  ERROR: "error",
+} as const;
+
 export type DownloadStatus =
-  | "queued"
-  | "downloading"
-  | "paused"
-  | "completed"
-  | "error";
+  (typeof DOWNLOAD_STATUS)[keyof typeof DOWNLOAD_STATUS];
 
 export type FileCategory =
   | "all"

@@ -10,6 +10,7 @@ pub fn run() {
     let app_state = Arc::new(AppState::new());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -18,6 +19,8 @@ pub fn run() {
             commands::downloads::pause_download,
             commands::downloads::resume_download,
             commands::downloads::remove_download,
+            commands::downloads::open_download_folder,
+            commands::downloads::open_downloaded_file,
             commands::settings::get_settings,
             commands::settings::update_settings,
         ])

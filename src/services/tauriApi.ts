@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { AddDownloadRequest, AppSettings, DownloadTask } from "../types/download";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   defaultSaveDir: "Downloads",
   defaultConnections: 8,
   maxConcurrentDownloads: 3,
@@ -43,14 +44,35 @@ export const tauriApi = {
     return invoke("remove_download", { id, deleteFile });
   },
 
+  async openDownloadFolder(saveDir: string, filename?: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_download_folder", { saveDir, filename });
+  },
+
+  async openDownloadedFile(saveDir: string, filename: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_downloaded_file", { saveDir, filename });
+  },
+
   async getSettings(): Promise<AppSettings> {
     if (!isTauriRuntime()) return DEFAULT_SETTINGS;
     return invoke<AppSettings>("get_settings");
   },
 
-  async updateSettings(settings: AppSettings): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return invoke("update_settings", { settings });
+  async updateSettings(settings: AppSettings): Promise<AppSettings> {
+    if (!isTauriRuntime()) return settings;
+    return invoke<AppSettings>("update_settings", { settings });
+  },
+
+  async pickFolder(defaultPath?: string, title = "Select Download Folder"): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: defaultPath?.trim() || undefined,
+      title,
+    });
+    return typeof selected === "string" ? selected : null;
   },
 
   async onDownloadProgress(

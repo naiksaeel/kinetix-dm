@@ -1,0 +1,83 @@
+# KinetixDM — Phase 1 & 2 Fixes and Improvements
+
+Tracking bugs, specification mismatches, and technical improvements identified during the Phase 1 & 2 audit.
+
+Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
+
+---
+
+## 1. Bugs & Incorrect Behavior
+
+- `[DONE]` **Duplicate download rows on add (`src/App.tsx`)**
+  - `handleAddDownload` now uses `upsertTask` so an incoming `download://progress` event arriving before `addDownload()` resolves does not create a duplicate row or overwrite live status back to `queued`.
+
+- `[DONE]` **`AddDownloadModal` ignores loaded/updated settings (`src/components/modals/AddDownloadModal.tsx`, `src/components/modals/SettingsModal.tsx`)**
+  - Added a `useEffect` syncing `saveDir`, `connections`, and clearing `error` whenever `open`, `defaultSaveDir`, or `defaultConnections` updates, clamped submitted `connections` to `1..16`, and added native **Browse** folder pickers (`tauri-plugin-dialog` + `tauriApi.pickFolder`) to both `AddDownloadModal` and `SettingsModal`.
+
+- `[DONE]` **Require `206 Partial Content` for ranged segment requests (`src-tauri/src/engine/mod.rs`)**
+  - Added `validate_segment_response_status` so ranged segment requests require `HTTP 206 Partial Content` instead of accepting `200 OK`, preventing overlapping full-body writes across segments (with unit tests).
+
+- `[DONE]` **Unknown-size (`Content-Length` absent) completed downloads show `0%` and narrow bottom segment bar (`src-tauri/src/engine/mod.rs`, `src/components/downloads/DownloadRow.tsx`, `src/components/downloads/SegmentInspector.tsx`)**
+  - Chunked responses without `Content-Length` (e.g., HTML/GitHub pages) left `total_bytes = None` and `end_byte = 0` on completion, causing `DownloadRow` to show `0%` and `--` size, while `SegmentInspector`'s fixed `grid-cols-8` squeezed a 1-segment download into 1/8th width.
+  - Added `mark_task_completed` to populate `total_bytes` and segment `end_byte` upon completion, fixed `DownloadRow` to show `100%` when completed and downloaded size / indeterminate pulse while streaming, and made `SegmentInspector`'s grid adapt to `task.segments.length`.
+
+- `[DONE]` **Transient segment errors & `429 Too Many Requests` fail large downloads mid-transfer (e.g., `https://fsn1-speed.hetzner.com/1GB.bin`) (`src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`, `src/components/downloads/SegmentInspector.tsx`, `src/components/downloads/DownloadRow.tsx`)**
+  - Added `connect_timeout` (15s) and `read_timeout` (30s) on the shared `reqwest::Client`, a paced `ConnectionQueue` that staggers outgoing segment requests (100 ms), enforces shared `Retry-After`/exponential cooldowns across all segments, debounces `429` concurrency step-down (once per 2s window so a burst doesn't collapse straight to `1`) and recovers concurrency on clean segment completions, plus early sibling abort on fatal errors and visible `errorMessage` rendering in `SegmentInspector` + `DownloadRow` badge tooltip.
+
+- `[DONE]` **Download completion notification modal & clickable destination path (`src/components/modals/DownloadCompleteModal.tsx`, `src/App.tsx`, `src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`, `src-tauri/src/lib.rs`)**
+  - Added `DownloadCompleteModal` triggered when a task finishes, displaying file name, size, connections, source URL, a clickable destination folder path, and **Open File** / **Open Folder** actions backed by `open_download_folder` and `open_downloaded_file` IPC commands (plus an **Open folder** item in `DownloadRow`'s context menu).
+
+- `[DONE]` **Reset byte counters when resuming non-range downloads (`src-tauri/src/engine/mod.rs`)**
+  - Added `supports_ranged_resume` and `reset_task_progress` in `run_download` so non-range transfers reset `downloaded_bytes`, `speed_bps`, `eta_seconds`, and segment progress to `0` before restarting from byte `0`, and `execute_transfer` truncates `.part` when `downloaded_bytes == 0` (with unit test).
+
+- `[DONE]` **Verify `.part` file existence/size on resume (`src-tauri/src/engine/mod.rs`)**
+  - Added `part_file_path` and `is_part_file_valid_for_resume` in `run_download` so resuming a ranged download verifies the `.part` file exists with the expected pre-allocated length; if missing or mismatched, progress resets to `0` and restarts cleanly (with async unit test).
+
+- `[DONE]` **Sanitize inferred filenames, decode URLs, and avoid silent overwrites (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
+  - Added `Content-Disposition` (`filename*` / `filename`) extraction in `probe_url`, `percent_decode`, `sanitize_filename` (strips traversal segments, Windows-invalid characters `<>:"/\|?*`, trailing dots/spaces, and Windows reserved device names), and `allocate_unique_filename` + `next_available_file_path` so existing files and concurrent `.part` transfers auto-rename (`file (1).ext`) instead of overwriting or colliding (with unit tests).
+
+- `[DONE]` **Surface settings and IPC action errors in the UI (`src/components/modals/SettingsModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/components/downloads/DownloadTable.tsx`, `src/utils/format.ts`, `src/App.tsx`)**
+  - Added `formatError` in `src/utils/format.ts`, `try/catch` + inline error banner + saving state in `SettingsModal`, and `runAction`/promise `.catch` handling with a dismissible error banner in `App.tsx` covering `listDownloads`, `getSettings`, `onDownloadProgress`, pause, resume, remove, and `DownloadRow` context-menu `openDownloadFolder`.
+
+- `[DONE]` **Validate `update_settings` inputs and expose `deleteFile` on removal (`src-tauri/src/commands/settings.rs`, `src-tauri/src/commands/downloads.rs`, `src/components/modals/RemoveDownloadModal.tsx`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`)**
+  - Added `sanitize_settings` (with unit tests) in `settings.rs` to reject empty `default_save_dir`, clamp `default_connections` (`1..16`) and `max_concurrent_downloads` (`1..10`), normalize `0` speed limits to `None`, and return the sanitized `AppSettings`.
+  - Added `remove_file_with_retry` in `downloads.rs`, a **Remove & delete file** context-menu action in `DownloadRow`, and `RemoveDownloadModal` (with a toggle to delete `.part`/downloaded files from disk) triggered from the toolbar **Remove** button.
+
+- `[DONE]` **Prevent duplicate worker spawn on rapid `resume_download` calls (`src-tauri/src/commands/downloads.rs`)**
+  - Added `try_mark_task_for_resume` under `tasks.write()` in `resume_download` so the task transitions atomically from `Paused`/`Error` to `Queued` before spawning `run_download`, ignoring duplicate rapid resume clicks (with unit test).
+
+---
+
+## 2. Doc & Spec Mismatches
+
+- `[DONE]` **Implement missing keyboard shortcuts (`src/App.tsx`, `src/hooks/useWorkbenchShortcuts.ts`, `src/utils/keyboardShortcuts.ts`, `docs/UI_COMPONENT_MAP.md`)**
+  - Added `resolveWorkbenchShortcut` and `isAddUrlShortcut` in `src/utils/keyboardShortcuts.ts` (with unit tests in `tests/keyboardShortcuts.test.ts`) and extracted `useWorkbenchShortcuts` in `src/hooks/useWorkbenchShortcuts.ts` wired from `src/App.tsx` for `Ctrl+N` (Add URL), `Delete` (open `RemoveDownloadModal` for selected download), `Space` (pause/resume selected download), and `Escape` (fallback modal close), guarding against open modals/menus, key repeats, editable inputs, and focused interactive controls.
+
+- `[DONE]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`, `src/utils/settingsForm.ts`)**
+  - Added string-backed form state and validation/clamping helpers in `src/utils/settingsForm.ts` (with unit tests in `tests/settingsForm.test.ts`) so `defaultConnections` (`1..16`) and `maxConcurrentDownloads` (`1..10`) can be cleared freely and clamped cleanly on blur/submit instead of snapping back via `|| 8` / `|| 3`.
+  - Added a Global Speed Limit numeric input with `KB/s` / `MB/s` unit toggle and live `Unlimited`/formatted speed preview in `SettingsModal`, normalizing blank or `0` to `null`.
+
+- `[DONE]` **Sync `docs/PLAN.md` and `docs/ARCHITECTURE.md` with existing `src-tauri/src/` implementation (`docs/PLAN.md`, `docs/ARCHITECTURE.md`)**
+  - Updated `docs/PLAN.md` Phase 3 and Phase 4 statuses to reflect implemented URL probing, single-stream fallback, multi-connection downloader with `ConnectionQueue`, `.part` pre-allocation/atomic rename, and `open_download_folder` / `open_downloaded_file` while keeping SQLite persistence, `ETag`/`If-Range` validation, and mock-server integration tests marked `[TODO]` / `[IN PROGRESS]`.
+  - Updated `docs/ARCHITECTURE.md` Sections 1–5 to distinguish current `src-tauri/src/` modules from planned Phase 3–4 modules and document the exact IPC commands (`add_download(request)`, `open_download_folder`, `open_downloaded_file`, `update_settings -> AppSettings`) and single-`DownloadTask` `download://progress` event contract.
+
+- `[DONE]` **Update package author metadata (`src-tauri/Cargo.toml`)**
+  - Replaced placeholder `authors = ["you"]` with `authors = ["naiksaeel <saeelnaik51@gmail.com>"]`.
+
+---
+
+## 3. Performance, UX & Accessibility Improvements
+
+- `[DONE]` **Reduce `tasks` write-lock and `File` mutex contention (`src-tauri/src/engine/mod.rs`)**
+  - Replaced per-chunk `state.tasks.write().await` updates with lock-free per-segment `AtomicU64` + `AtomicBool` counters in `TransferProgress`, read by the 150 ms ticker and flushed back on transfer completion/pause/error (`sync_task_progress`).
+  - Replaced per-chunk `Mutex<tokio::fs::File>` `seek` + `write_all` with a lock-free `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix) and reusable 128 KiB per-worker write buffers flushed on capacity or 120 ms interval (with unit tests).
+
+- `[DONE]` **Make `SegmentInspector` grid adapt to connection count (`src/components/downloads/SegmentInspector.tsx`)**
+  - Updated `SegmentInspector` to compute columns from `task.segments.length` (`1..8`) instead of hardcoding `grid-cols-8`.
+
+- `[DONE]` **Improve unknown-size (`totalBytes === null`) download display (`src/components/downloads/DownloadRow.tsx`)**
+  - Updated `DownloadRow` to show `downloadedBytes` in Size, an indeterminate pulse indicator while streaming, and `100%` upon completion.
+
+- `[DONE]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
+  - Mapped `--color-status-done`, `--color-status-paused`, `--color-status-error`, and `--color-status-queued` in `src/styles/tokens.css` (`@theme inline`) and updated `DownloadRow.tsx` (`STATUS_BADGE_CLASSES`, `DOWNLOAD_STATUS`) to use semantic status tokens instead of hardcoded Tailwind palette colors.
+  - Added `aria-label="Settings"` to the icon-only Settings button in `TitleToolbar.tsx`.
