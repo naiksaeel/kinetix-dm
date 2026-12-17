@@ -39,6 +39,7 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/types/download.ts](../src/types/download.ts) | Domain Types | `DownloadTask`, `DownloadStatus`, `SegmentProgress`, `AppSettings` |
 | [src/utils/format.ts](../src/utils/format.ts) | Formatting Helpers | `formatBytes`, `formatSpeed`, `formatEta`, `formatError` |
 | [src/utils/downloadFilters.ts](../src/utils/downloadFilters.ts) | Task Helpers | `upsertTask`, `computeFilterCounts`, `filterTasks`, `computeTotalSpeedBps` |
+| [src/utils/keyboardShortcuts.ts](../src/utils/keyboardShortcuts.ts) | Shortcut Helpers | `resolveWorkbenchShortcut`, `isAddUrlShortcut` for global workbench keys |
 | [src/hooks/useDownloadsWorkbench.ts](../src/hooks/useDownloadsWorkbench.ts) | Workbench Hook | Tauri IPC state, progress subscription, completion queue, and action handlers |
 | [src/services/tauriApi.ts](../src/services/tauriApi.ts) | IPC Client | Typed wrappers around `@tauri-apps/api/core` |
 | [src/components/layout/AppShell.tsx](../src/components/layout/AppShell.tsx) | `AppShell` | Grid shell binding toolbar, sidebar, main pane, drawer, status bar |

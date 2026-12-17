@@ -50,8 +50,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 2. Doc & Spec Mismatches
 
-- `[TODO]` **Implement missing keyboard shortcuts (`src/App.tsx`, `docs/UI_COMPONENT_MAP.md`)**
-  - `UI_COMPONENT_MAP.md` specifies `Ctrl+N` (Add URL), `Delete` (remove selected), `Space` (pause/resume selected), and `Escape` (close modal). `Delete` and `Space` are not wired up yet.
+- `[DONE]` **Implement missing keyboard shortcuts (`src/App.tsx`, `src/utils/keyboardShortcuts.ts`, `docs/UI_COMPONENT_MAP.md`)**
+  - Added `resolveWorkbenchShortcut` and `isAddUrlShortcut` in `src/utils/keyboardShortcuts.ts` (with unit tests in `tests/keyboardShortcuts.test.ts`) and wired `Ctrl+N` (Add URL), `Delete` (open `RemoveDownloadModal` for selected download), `Space` (pause/resume selected download), and `Escape` (fallback modal close) in `src/App.tsx`, guarding against open modals/menus, key repeats, editable inputs, and focused interactive controls.
 
 - `[TODO]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`)**
   - `StatusBar` renders `globalSpeedLimitBps` and `AppSettings` includes it, but `SettingsModal` has no input to configure it (and numeric inputs use `|| 8` / `|| 3`, making clearing/clamping awkward).

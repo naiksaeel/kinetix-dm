@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DownloadTable } from "@/components/downloads/DownloadTable";
 import { SegmentInspector } from "@/components/downloads/SegmentInspector";
 import { AppShell } from "@/components/layout/AppShell";
@@ -18,6 +18,29 @@ import {
   computeTotalSpeedBps,
   filterTasks,
 } from "@/utils/downloadFilters";
+import {
+  isAddUrlShortcut,
+  resolveWorkbenchShortcut,
+} from "@/utils/keyboardShortcuts";
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return (
+    target.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""]',
+    ) !== null
+  );
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.closest(
+      'button, a[href], summary, [role="button"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [role="tab"]',
+    ) !== null
+  );
+}
 
 export function App() {
   const {
@@ -42,17 +65,6 @@ export function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [pendingRemoveTask, setPendingRemoveTask] = useState<DownloadTask | null>(null);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        setShowAddModal(true);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
   const counts = useMemo(() => computeFilterCounts(tasks), [tasks]);
   const filteredTasks = useMemo(
     () => filterTasks(tasks, activeFilter, searchQuery),
@@ -63,6 +75,92 @@ export function App() {
     [tasks, selectedId],
   );
   const totalSpeedBps = useMemo(() => computeTotalSpeedBps(tasks), [tasks]);
+
+  const hasOpenModal =
+    showAddModal ||
+    showSettingsModal ||
+    pendingRemoveTask !== null ||
+    completedQueue.length > 0;
+
+  const shortcutStateRef = useRef({
+    hasOpenModal: false,
+    showAddModal: false,
+    showSettingsModal: false,
+    pendingRemoveTask: null as DownloadTask | null,
+    hasCompletedModal: false,
+    selectedTask: null as DownloadTask | null,
+    pauseById,
+    resumeById,
+    shiftCompleted,
+  });
+
+  useEffect(() => {
+    shortcutStateRef.current = {
+      hasOpenModal,
+      showAddModal,
+      showSettingsModal,
+      pendingRemoveTask,
+      hasCompletedModal: completedQueue.length > 0,
+      selectedTask,
+      pauseById,
+      resumeById,
+      shiftCompleted,
+    };
+  });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isAddUrlShortcut(e)) {
+        e.preventDefault();
+      }
+
+      const state = shortcutStateRef.current;
+      const action = resolveWorkbenchShortcut(e, {
+        hasOpenModal: state.hasOpenModal,
+        selectedStatus: state.selectedTask?.status ?? null,
+        isEditableTarget: isEditableTarget(e.target),
+        isInteractiveTarget: isInteractiveTarget(e.target),
+        isMenuOpen: document.querySelector('[role="menu"]') !== null,
+      });
+
+      if (!action) return;
+
+      e.preventDefault();
+      switch (action.type) {
+        case "open-add-modal":
+          setShowAddModal(true);
+          break;
+        case "close-modal":
+          if (state.pendingRemoveTask) {
+            setPendingRemoveTask(null);
+          } else if (state.hasCompletedModal) {
+            state.shiftCompleted();
+          } else if (state.showSettingsModal) {
+            setShowSettingsModal(false);
+          } else if (state.showAddModal) {
+            setShowAddModal(false);
+          }
+          break;
+        case "request-remove-selected":
+          if (state.selectedTask) {
+            setPendingRemoveTask(state.selectedTask);
+          }
+          break;
+        case "pause-selected":
+          if (state.selectedTask) {
+            void state.pauseById(state.selectedTask.id);
+          }
+          break;
+        case "resume-selected":
+          if (state.selectedTask) {
+            void state.resumeById(state.selectedTask.id);
+          }
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   async function handleAddDownload(req: AddDownloadRequest) {
     const created = await addDownload(req);
