@@ -2,7 +2,7 @@
 name = "kinetixdm"
 version = "0.1.0"
 description = "KinetixDM — High-performance Windows download manager"
-authors = ["you"]
+authors = ["naiksaeel <saeelnaik51@gmail.com>"]
 edition = "2024"
 
 [lib]

@@ -61,8 +61,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - Updated `docs/PLAN.md` Phase 3 and Phase 4 statuses to reflect implemented URL probing, single-stream fallback, multi-connection downloader with `ConnectionQueue`, `.part` pre-allocation/atomic rename, and `open_download_folder` / `open_downloaded_file` while keeping SQLite persistence, `ETag`/`If-Range` validation, and mock-server integration tests marked `[TODO]` / `[IN PROGRESS]`.
   - Updated `docs/ARCHITECTURE.md` Sections 1–5 to distinguish current `src-tauri/src/` modules from planned Phase 3–4 modules and document the exact IPC commands (`add_download(request)`, `open_download_folder`, `open_downloaded_file`, `update_settings -> AppSettings`) and single-`DownloadTask` `download://progress` event contract.
 
-- `[TODO]` **Update package author metadata (`src-tauri/Cargo.toml`)**
-  - Replace placeholder `authors = ["you"]`.
+- `[DONE]` **Update package author metadata (`src-tauri/Cargo.toml`)**
+  - Replaced placeholder `authors = ["you"]` with `authors = ["naiksaeel <saeelnaik51@gmail.com>"]`.
 
 ---
 
