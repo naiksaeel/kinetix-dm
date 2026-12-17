@@ -31,12 +31,12 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 ---
 
 ## Phase 3 — Core Segmented Download Engine (MVP)
-- [TODO] Probe target URL (`HEAD` with fallback `GET Range: bytes=0-0`) for `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`, and `Content-Disposition`
-- [TODO] Implement single-stream fallback when servers do not support `Range`
-- [TODO] Implement multi-connection segmented downloader (`tokio` + `reqwest`) with configurable connections (default `8`)
-- [TODO] Pre-allocate `.part` file and write segment chunks at exact byte offsets using pooled buffers
+- [DONE] Probe target URL (`HEAD` with fallback `GET Range: bytes=0-0`) for `Content-Length`, `Accept-Ranges`, `Content-Range`, and `Content-Disposition` filename detection (`src-tauri/src/engine/mod.rs`)
+- [DONE] Implement single-stream fallback when servers do not support `Range` or `total_bytes` is unknown
+- [DONE] Implement multi-connection segmented downloader (`tokio` + `reqwest`) with configurable connections (default `8`) plus `ConnectionQueue` request pacing and `429` cooldown/recovery
+- [DONE] Pre-allocate `.part` file, write segment chunks at exact byte offsets, validate `.part` integrity on resume, and atomically finalize to unique filenames
 - [TODO] Persist download and segment byte progress in SQLite (`rusqlite`, WAL mode)
-- [TODO] Support pause, resume across app restarts (with `If-Range` / `ETag` verification), and clean cancel
+- [IN PROGRESS] Support pause, resume across app restarts (with `If-Range` / `ETag` / `Last-Modified` verification), and clean cancel *(in-session pause/resume/cancel implemented; SQLite persistence and `ETag`/`If-Range` header validation pending)*
 - [TODO] Add automated Rust integration tests against a local mock HTTP Range server
 
 **Acceptance Criteria:** Multi-connection downloads saturate local/test bandwidth, pause/resume cleanly without corrupting bytes (verified by SHA-256), and survive app restart.
@@ -48,7 +48,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 - [TODO] Token-bucket rate limiter (global bandwidth cap + per-download cap)
 - [TODO] Dynamic segment work-stealing (split remaining bytes of slow segments when fast ones finish)
 - [TODO] Windows system tray icon (`Hide/Show`, `Pause All`, `Resume All`, `Exit`) with low-RAM background mode
-- [TODO] Optional clipboard URL watcher + "Open file" / "Open containing folder" + SHA-256 checksum verifier
+- [IN PROGRESS] Optional clipboard URL watcher + "Open file" / "Open containing folder" + SHA-256 checksum verifier *(`open_download_folder` and `open_downloaded_file` implemented; clipboard watcher and SHA-256 verifier pending)*
 
 **Acceptance Criteria:** Background tray mode idles cleanly; speed limit holds within ±5%; queue promotes pending downloads automatically.
 

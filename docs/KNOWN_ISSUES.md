@@ -57,9 +57,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - Added string-backed form state and validation/clamping helpers in `src/utils/settingsForm.ts` (with unit tests in `tests/settingsForm.test.ts`) so `defaultConnections` (`1..16`) and `maxConcurrentDownloads` (`1..10`) can be cleared freely and clamped cleanly on blur/submit instead of snapping back via `|| 8` / `|| 3`.
   - Added a Global Speed Limit numeric input with `KB/s` / `MB/s` unit toggle and live `Unlimited`/formatted speed preview in `SettingsModal`, normalizing blank or `0` to `null`.
 
-- `[TODO]` **Sync `docs/PLAN.md` and `docs/ARCHITECTURE.md` with existing `src-tauri/src/` implementation (`docs/PLAN.md`, `docs/ARCHITECTURE.md`)**
-  - `PLAN.md` Phase 3 still marks URL probing, single-stream fallback, multi-connection downloader, and `.part` pre-allocation as `[TODO]`, even though initial implementations (plus `ConnectionQueue` pacing/cooldowns) already exist in `src-tauri/src/engine/mod.rs`.
-  - `ARCHITECTURE.md` Section 5 lists `probe_url`, `open_download_location(id)`, batched `download://progress` arrays, and `download://status`, whereas the codebase implements `open_download_folder`, `open_downloaded_file`, and single-`DownloadTask` `download://progress` events.
+- `[DONE]` **Sync `docs/PLAN.md` and `docs/ARCHITECTURE.md` with existing `src-tauri/src/` implementation (`docs/PLAN.md`, `docs/ARCHITECTURE.md`)**
+  - Updated `docs/PLAN.md` Phase 3 and Phase 4 statuses to reflect implemented URL probing, single-stream fallback, multi-connection downloader with `ConnectionQueue`, `.part` pre-allocation/atomic rename, and `open_download_folder` / `open_downloaded_file` while keeping SQLite persistence, `ETag`/`If-Range` validation, and mock-server integration tests marked `[TODO]` / `[IN PROGRESS]`.
+  - Updated `docs/ARCHITECTURE.md` Sections 1–5 to distinguish current `src-tauri/src/` modules from planned Phase 3–4 modules and document the exact IPC commands (`add_download(request)`, `open_download_folder`, `open_downloaded_file`, `update_settings -> AppSettings`) and single-`DownloadTask` `download://progress` event contract.
 
 - `[TODO]` **Update package author metadata (`src-tauri/Cargo.toml`)**
   - Replace placeholder `authors = ["you"]`.
