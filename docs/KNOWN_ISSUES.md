@@ -78,6 +78,6 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Improve unknown-size (`totalBytes === null`) download display (`src/components/downloads/DownloadRow.tsx`)**
   - Updated `DownloadRow` to show `downloadedBytes` in Size, an indeterminate pulse indicator while streaming, and `100%` upon completion.
 
-- `[TODO]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
-  - Wire `--status-done`, `--status-paused`, `--status-error`, and `--status-queued` from `tokens.css` instead of hardcoded Tailwind palette colors.
-  - Add `aria-label="Settings"` to the icon-only Settings button in `TitleToolbar.tsx`.
+- `[DONE]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
+  - Mapped `--color-status-done`, `--color-status-paused`, `--color-status-error`, and `--color-status-queued` in `src/styles/tokens.css` (`@theme inline`) and updated `DownloadRow.tsx` (`STATUS_BADGE_CLASSES`, `DOWNLOAD_STATUS`) to use semantic status tokens instead of hardcoded Tailwind palette colors.
+  - Added `aria-label="Settings"` to the icon-only Settings button in `TitleToolbar.tsx`.
