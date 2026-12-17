@@ -53,8 +53,9 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Implement missing keyboard shortcuts (`src/App.tsx`, `src/utils/keyboardShortcuts.ts`, `docs/UI_COMPONENT_MAP.md`)**
   - Added `resolveWorkbenchShortcut` and `isAddUrlShortcut` in `src/utils/keyboardShortcuts.ts` (with unit tests in `tests/keyboardShortcuts.test.ts`) and wired `Ctrl+N` (Add URL), `Delete` (open `RemoveDownloadModal` for selected download), `Space` (pause/resume selected download), and `Escape` (fallback modal close) in `src/App.tsx`, guarding against open modals/menus, key repeats, editable inputs, and focused interactive controls.
 
-- `[TODO]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`)**
-  - `StatusBar` renders `globalSpeedLimitBps` and `AppSettings` includes it, but `SettingsModal` has no input to configure it (and numeric inputs use `|| 8` / `|| 3`, making clearing/clamping awkward).
+- `[DONE]` **Add `globalSpeedLimitBps` control to `SettingsModal` (`src/components/modals/SettingsModal.tsx`, `src/utils/settingsForm.ts`)**
+  - Added string-backed form state and validation/clamping helpers in `src/utils/settingsForm.ts` (with unit tests in `tests/settingsForm.test.ts`) so `defaultConnections` (`1..16`) and `maxConcurrentDownloads` (`1..10`) can be cleared freely and clamped cleanly on blur/submit instead of snapping back via `|| 8` / `|| 3`.
+  - Added a Global Speed Limit numeric input with `KB/s` / `MB/s` unit toggle and live `Unlimited`/formatted speed preview in `SettingsModal`, normalizing blank or `0` to `null`.
 
 - `[TODO]` **Sync `docs/PLAN.md` and `docs/ARCHITECTURE.md` with existing `src-tauri/src/` implementation (`docs/PLAN.md`, `docs/ARCHITECTURE.md`)**
   - `PLAN.md` Phase 3 still marks URL probing, single-stream fallback, multi-connection downloader, and `.part` pre-allocation as `[TODO]`, even though initial implementations (plus `ConnectionQueue` pacing/cooldowns) already exist in `src-tauri/src/engine/mod.rs`.
