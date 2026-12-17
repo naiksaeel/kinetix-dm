@@ -68,10 +68,9 @@ pub async fn list_downloads(state: State<'_, Arc<AppState>>) -> Result<Vec<Downl
     Ok(tasks.clone())
 }
 
-#[tauri::command]
-pub async fn add_download(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+pub async fn create_and_enqueue_download(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
     request: AddDownloadRequest,
 ) -> Result<DownloadTask, String> {
     let parsed = Url::parse(request.url.trim()).map_err(|_| "Invalid download URL".to_string())?;
@@ -124,6 +123,8 @@ pub async fn add_download(
             supports_ranges: probe.supports_ranges,
             connections,
             segments,
+            etag: probe.etag,
+            last_modified: probe.last_modified,
             error_message: None,
             created_at,
         };
@@ -131,8 +132,26 @@ pub async fn add_download(
         task
     };
 
-    spawn_download_task(app, Arc::clone(state.inner()), id);
+    state.db.upsert_task_async(task.clone()).await?;
+    spawn_download_task(app, state, id);
     Ok(task)
+}
+
+#[tauri::command]
+pub async fn add_download(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    request: AddDownloadRequest,
+) -> Result<DownloadTask, String> {
+    create_and_enqueue_download(Some(app), Arc::clone(state.inner()), request).await
+}
+
+pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    let tokens = state.cancel_tokens.read().await;
+    if let Some(tx) = tokens.get(id) {
+        let _ = tx.send(true);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -140,23 +159,33 @@ pub async fn pause_download(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let tokens = state.cancel_tokens.read().await;
-    if let Some(tx) = tokens.get(&id) {
-        let _ = tx.send(true);
-    }
-    Ok(())
+    pause_download_by_id(state.inner(), &id).await
 }
 
-fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> bool {
-    let Some(task) = tasks
+fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> Option<DownloadTask> {
+    let task = tasks
         .iter_mut()
-        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
-    else {
-        return false;
-    };
+        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))?;
     task.status = DownloadStatus::Queued;
     task.error_message = None;
-    true
+    Some(task.clone())
+}
+
+pub async fn resume_download_by_id(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let queued_task = {
+        let mut tasks = state.tasks.write().await;
+        try_mark_task_for_resume(&mut tasks, &id)
+    };
+    if let Some(task) = queued_task {
+        let _ = state.db.upsert_task_async(task).await;
+        spawn_download_task(app, state, id);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -165,25 +194,18 @@ pub async fn resume_download(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let can_resume = {
-        let mut tasks = state.tasks.write().await;
-        try_mark_task_for_resume(&mut tasks, &id)
-    };
-    if can_resume {
-        spawn_download_task(app, Arc::clone(state.inner()), id);
-    }
+    let _ = resume_download_by_id(Some(app), Arc::clone(state.inner()), id).await?;
     Ok(())
 }
 
-#[tauri::command]
-pub async fn remove_download(
-    state: State<'_, Arc<AppState>>,
-    id: String,
+pub async fn remove_download_by_id(
+    state: &Arc<AppState>,
+    id: &str,
     delete_file: bool,
 ) -> Result<(), String> {
     {
         let tokens = state.cancel_tokens.read().await;
-        if let Some(tx) = tokens.get(&id) {
+        if let Some(tx) = tokens.get(id) {
             let _ = tx.send(true);
         }
     }
@@ -193,6 +215,8 @@ pub async fn remove_download(
         let idx = tasks.iter().position(|t| t.id == id);
         idx.map(|i| tasks.remove(i))
     };
+
+    state.db.delete_task_async(id.to_string()).await?;
 
     if delete_file {
         if let Some(task) = removed {
@@ -204,6 +228,15 @@ pub async fn remove_download(
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_download(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    delete_file: bool,
+) -> Result<(), String> {
+    remove_download_by_id(state.inner(), &id, delete_file).await
 }
 
 async fn remove_file_with_retry(path: &Path) {
@@ -308,6 +341,8 @@ mod tests {
             supports_ranges: true,
             connections: 8,
             segments: vec![],
+            etag: None,
+            last_modified: None,
             error_message: None,
             created_at: "0".to_string(),
         }];
@@ -334,13 +369,15 @@ mod tests {
             supports_ranges: true,
             connections: 8,
             segments: vec![],
+            etag: None,
+            last_modified: None,
             error_message: Some("previous error".to_string()),
             created_at: "0".to_string(),
         }];
 
-        assert!(try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1").is_some());
         assert_eq!(tasks[0].status, DownloadStatus::Queued);
         assert_eq!(tasks[0].error_message, None);
-        assert!(!try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1").is_none());
     }
 }

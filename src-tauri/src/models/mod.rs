@@ -1,6 +1,8 @@
+use crate::db::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
@@ -67,6 +69,10 @@ pub struct DownloadTask {
     pub supports_ranges: bool,
     pub connections: usize,
     pub segments: Vec<SegmentProgress>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
     pub error_message: Option<String>,
     pub created_at: String,
 }
@@ -117,24 +123,46 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub cancel_tokens: RwLock<HashMap<String, watch::Sender<bool>>>,
     pub client: reqwest::Client,
+    pub db: Arc<Database>,
     next_id: AtomicU64,
 }
 
 impl AppState {
-    pub fn new() -> Self {
-        let client = reqwest::Client::builder()
+    fn build_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .user_agent("KinetixDM/0.1")
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    pub fn new() -> Self {
+        let db = Arc::new(
+            Database::open_in_memory().expect("failed to initialize in-memory SQLite database"),
+        );
         Self {
             tasks: RwLock::new(Vec::new()),
             settings: RwLock::new(AppSettings::default()),
             cancel_tokens: RwLock::new(HashMap::new()),
-            client,
+            client: Self::build_client(),
+            db,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn from_database(db: Arc<Database>) -> Result<Self, String> {
+        let recovered_tasks = db.load_tasks_and_recover()?;
+        let loaded_settings = db.load_settings()?.unwrap_or_default();
+        let initial_seq = (recovered_tasks.len() as u64).saturating_add(1);
+        Ok(Self {
+            tasks: RwLock::new(recovered_tasks),
+            settings: RwLock::new(loaded_settings),
+            cancel_tokens: RwLock::new(HashMap::new()),
+            client: Self::build_client(),
+            db,
+            next_id: AtomicU64::new(initial_seq),
+        })
     }
 
     pub fn next_task_id(&self) -> String {

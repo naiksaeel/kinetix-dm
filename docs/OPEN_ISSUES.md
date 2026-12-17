@@ -8,11 +8,11 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 1. Download Engine Edge Cases
 
-- `[TODO]` **Reject premature EOF on ranged segments (`src-tauri/src/engine/mod.rs`)**
-  - In `attempt_segment_transfer`, if a `206 Partial Content` stream closes cleanly (`None`) while `supports_ranges && *current_offset <= seg.end_byte`, return a retryable `SegmentAttemptError` instead of marking the segment `Completed`, preventing zero-filled holes in pre-allocated `.part` files.
+- `[DONE]` **Reject premature EOF on ranged segments (`src-tauri/src/engine/mod.rs`)**
+  - In `attempt_segment_transfer`, returning a retryable `SegmentAttemptError` when `supports_ranges && *current_offset <= seg.end_byte` at stream EOF prevents truncated `206` streams from marking incomplete segments `Completed`.
 
-- `[TODO]` **Avoid sending `Range: bytes=0-0` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
-  - In `execute_transfer`, compute `supports_ranges` as `task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)` so 0-byte files do not trigger `416 Range Not Satisfiable`.
+- `[DONE]` **Avoid sending `Range: bytes=0-0` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
+  - `execute_transfer` now sets `supports_ranges = task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0)`.
 
 ---
 

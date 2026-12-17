@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
@@ -17,6 +18,7 @@ const PROGRESS_EVENT: &str = "download://progress";
 const MIN_MULTI_SEGMENT_BYTES: u64 = 256 * 1024;
 const WRITE_BUFFER_CAPACITY: usize = 128 * 1024;
 const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
+const DB_CHECKPOINT_TICKS: u32 = 10;
 const MAX_SEGMENT_RETRIES: u32 = 5;
 const MAX_RATE_LIMIT_RETRIES: u32 = 10;
 const REQUEST_PACE_MS: u64 = 100;
@@ -25,10 +27,57 @@ pub struct ProbeResult {
     pub total_bytes: Option<u64>,
     pub supports_ranges: bool,
     pub suggested_filename: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+fn header_trimmed(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn if_range_validator<'a>(
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_weak_etag = tag.starts_with("W/") || tag.starts_with("w/");
+        if !is_weak_etag {
+            return Some(tag);
+        }
+    }
+    last_modified.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn remote_resource_changed(task: &DownloadTask, probe: &ProbeResult) -> bool {
+    if task.total_bytes != probe.total_bytes {
+        return true;
+    }
+    if task.supports_ranges && !probe.supports_ranges {
+        return true;
+    }
+    if let (Some(prev_etag), Some(next_etag)) = (task.etag.as_deref(), probe.etag.as_deref()) {
+        if prev_etag != next_etag {
+            return true;
+        }
+    } else if let (Some(prev_lm), Some(next_lm)) =
+        (task.last_modified.as_deref(), probe.last_modified.as_deref())
+    {
+        if prev_lm != next_lm {
+            return true;
+        }
+    }
+    false
 }
 
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResult, String> {
     let mut head_filename = None;
+    let mut head_etag = None;
+    let mut head_last_modified = None;
     if let Ok(resp) = client.head(url).send().await {
         if resp.status().is_success() {
             head_filename = resp
@@ -36,6 +85,8 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
                 .get(CONTENT_DISPOSITION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_disposition_filename);
+            head_etag = header_trimmed(resp.headers(), ETAG);
+            head_last_modified = header_trimmed(resp.headers(), LAST_MODIFIED);
             let total_bytes = resp
                 .headers()
                 .get(CONTENT_LENGTH)
@@ -52,6 +103,8 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
                     total_bytes,
                     supports_ranges,
                     suggested_filename: head_filename,
+                    etag: head_etag,
+                    last_modified: head_last_modified,
                 });
             }
         }
@@ -70,6 +123,8 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename)
         .or(head_filename);
+    let etag = header_trimmed(resp.headers(), ETAG).or(head_etag);
+    let last_modified = header_trimmed(resp.headers(), LAST_MODIFIED).or(head_last_modified);
 
     if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let total_bytes = resp
@@ -82,6 +137,8 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
             total_bytes,
             supports_ranges: true,
             suggested_filename: get_filename,
+            etag,
+            last_modified,
         });
     }
 
@@ -99,6 +156,8 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
         total_bytes,
         supports_ranges: false,
         suggested_filename: get_filename,
+        etag,
+        last_modified,
     })
 }
 
@@ -139,62 +198,130 @@ pub fn build_segments(total_bytes: Option<u64>, connections: usize, supports_ran
     }
 }
 
-pub fn spawn_download_task(app: AppHandle, state: Arc<AppState>, id: String) {
+pub fn spawn_download_task(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
     tauri::async_runtime::spawn(async move {
         run_download(app, state, id).await;
     });
 }
 
-async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
+enum TransferOutcome {
+    Finished(String),
+    ResourceChanged,
+}
+
+fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
+    task.total_bytes = probe.total_bytes;
+    task.supports_ranges = probe.supports_ranges;
+    task.etag = probe.etag;
+    task.last_modified = probe.last_modified;
+    task.segments = build_segments(probe.total_bytes, task.connections, probe.supports_ranges);
+    task.connections = task.segments.len();
+    reset_task_progress(task);
+}
+
+pub async fn run_download(app: Option<AppHandle>, state: Arc<AppState>, id: String) {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     {
         let mut tokens = state.cancel_tokens.write().await;
         tokens.insert(id.clone(), cancel_tx);
     }
 
-    let check_info = {
-        let tasks = state.tasks.read().await;
-        let Some(task) = tasks.iter().find(|t| t.id == id) else {
-            return;
-        };
-        let has_progress = task.downloaded_bytes > 0
-            || task
-                .segments
-                .iter()
-                .any(|s| s.downloaded_bytes > 0 || s.status == DownloadStatus::Completed);
-        if supports_ranged_resume(task) && has_progress {
-            task.total_bytes
-                .map(|total| (part_file_path(&task.save_dir, &task.filename), total))
-        } else {
-            None
-        }
-    };
+    let mut restarted_on_change = false;
 
-    let part_valid = match check_info {
-        Some((part_path, total)) => is_part_file_valid_for_resume(&part_path, total).await,
-        None => true,
-    };
-
-    let task_snapshot = {
-        let mut tasks = state.tasks.write().await;
-        let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
-            return;
-        };
-        if !supports_ranged_resume(task) || !part_valid {
-            reset_task_progress(task);
-        }
-        task.status = DownloadStatus::Downloading;
-        task.error_message = None;
-        for seg in &mut task.segments {
-            if seg.status != DownloadStatus::Completed {
-                seg.status = DownloadStatus::Downloading;
+    let result: Result<String, String> = loop {
+        let resume_meta = {
+            let tasks = state.tasks.read().await;
+            let Some(task) = tasks.iter().find(|t| t.id == id) else {
+                let mut tokens = state.cancel_tokens.write().await;
+                tokens.remove(&id);
+                return;
+            };
+            let has_progress = task.downloaded_bytes > 0
+                || task
+                    .segments
+                    .iter()
+                    .any(|s| s.downloaded_bytes > 0 || s.status == DownloadStatus::Completed);
+            let can_resume_ranged = supports_ranged_resume(task) && has_progress;
+            if can_resume_ranged {
+                task.total_bytes.map(|total| {
+                    (
+                        part_file_path(&task.save_dir, &task.filename),
+                        total,
+                        task.url.clone(),
+                        task.etag.is_some() || task.last_modified.is_some(),
+                    )
+                })
+            } else {
+                None
             }
-        }
-        task.clone()
-    };
-    emit_task(&app, &task_snapshot);
+        };
 
-    let result = execute_transfer(&app, &state, &task_snapshot, cancel_rx.clone()).await;
+        let (part_valid, changed_probe) = match resume_meta {
+            Some((part_path, total, url, has_validator)) => {
+                let valid_file = is_part_file_valid_for_resume(&part_path, total).await;
+                if valid_file && has_validator {
+                    let next_probe = probe_url(&state.client, &url).await.ok();
+                    (true, next_probe)
+                } else {
+                    (valid_file, None)
+                }
+            }
+            None => (true, None),
+        };
+
+        let task_snapshot = {
+            let mut tasks = state.tasks.write().await;
+            let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
+                let mut tokens = state.cancel_tokens.write().await;
+                tokens.remove(&id);
+                return;
+            };
+
+            if !supports_ranged_resume(task) || !part_valid {
+                reset_task_progress(task);
+            } else if let Some(probe) = changed_probe {
+                if remote_resource_changed(task, &probe) {
+                    apply_reprobe_reset(task, probe);
+                }
+            }
+
+            task.status = DownloadStatus::Downloading;
+            task.error_message = None;
+            for seg in &mut task.segments {
+                if seg.status != DownloadStatus::Completed {
+                    seg.status = DownloadStatus::Downloading;
+                }
+            }
+            task.clone()
+        };
+
+        let _ = state.db.upsert_task_async(task_snapshot.clone()).await;
+        emit_task(app.as_ref(), &task_snapshot);
+
+        match execute_transfer(app.as_ref(), &state, &task_snapshot, cancel_rx.clone()).await {
+            Ok(TransferOutcome::Finished(final_name)) => break Ok(final_name),
+            Ok(TransferOutcome::ResourceChanged) if !restarted_on_change => {
+                restarted_on_change = true;
+                if let Ok(probe) = probe_url(&state.client, &task_snapshot.url).await {
+                    let mut tasks = state.tasks.write().await;
+                    if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                        apply_reprobe_reset(task, probe);
+                    }
+                } else {
+                    let mut tasks = state.tasks.write().await;
+                    if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                        reset_task_progress(task);
+                        task.etag = None;
+                        task.last_modified = None;
+                    }
+                }
+            }
+            Ok(TransferOutcome::ResourceChanged) => {
+                break Err("Remote file changed during transfer; please retry".to_string());
+            }
+            Err(err) => break Err(err),
+        }
+    };
 
     {
         let mut tokens = state.cancel_tokens.write().await;
@@ -238,7 +365,8 @@ async fn run_download(app: AppHandle, state: Arc<AppState>, id: String) {
     };
 
     if let Some(task) = final_snapshot {
-        emit_task(&app, &task);
+        let _ = state.db.upsert_task_async(task.clone()).await;
+        emit_task(app.as_ref(), &task);
     }
 }
 
@@ -384,11 +512,11 @@ async fn write_chunk_at_offset<B: AsRef<[u8]> + Send + 'static>(
 }
 
 async fn execute_transfer(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     state: &Arc<AppState>,
     task: &DownloadTask,
     cancel_rx: watch::Receiver<bool>,
-) -> Result<String, String> {
+) -> Result<TransferOutcome, String> {
     let save_dir = PathBuf::from(&task.save_dir);
     tokio::fs::create_dir_all(&save_dir)
         .await
@@ -417,7 +545,7 @@ async fn execute_transfer(
     let progress = Arc::new(TransferProgress::from_task(task));
 
     // Spawn throttled 150ms progress ticker reading lock-free atomics
-    let ticker_app = app.clone();
+    let ticker_app = app.cloned();
     let ticker_state = Arc::clone(state);
     let ticker_progress = Arc::clone(&progress);
     let ticker_id = task.id.clone();
@@ -428,9 +556,11 @@ async fn execute_transfer(
         let mut interval = tokio::time::interval(Duration::from_millis(150));
         let mut last_bytes = initial_bytes;
         let mut last_instant = Instant::now();
+        let mut tick_count: u32 = 0;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
+                    tick_count = tick_count.wrapping_add(1);
                     let now = Instant::now();
                     let elapsed = now.duration_since(last_instant).as_secs_f64().max(0.05);
                     let mut snapshot = None;
@@ -453,7 +583,10 @@ async fn execute_transfer(
                         }
                     }
                     if let Some(t) = snapshot {
-                        emit_task(&ticker_app, &t);
+                        emit_task(ticker_app.as_ref(), &t);
+                        if tick_count % DB_CHECKPOINT_TICKS == 0 {
+                            let _ = ticker_state.db.upsert_task_async(t).await;
+                        }
                     }
                 }
                 _ = done_rx.changed() => break,
@@ -468,6 +601,13 @@ async fn execute_transfer(
 
     let (abort_tx, abort_rx) = watch::channel(false);
     let queue = Arc::new(ConnectionQueue::new(task.connections.max(1)));
+    let supports_ranges = task.supports_ranges && task.total_bytes.is_some_and(|t| t > 0);
+    let if_range = if supports_ranges {
+        if_range_validator(task.etag.as_deref(), task.last_modified.as_deref()).map(ToString::to_string)
+    } else {
+        None
+    };
+
     let mut handles = Vec::with_capacity(task.segments.len());
     for seg in &task.segments {
         if seg.status == DownloadStatus::Completed {
@@ -478,7 +618,7 @@ async fn execute_transfer(
         let progress_ref = Arc::clone(&progress);
         let file_ref = Arc::clone(&shared_file);
         let seg_clone = seg.clone();
-        let supports_ranges = task.supports_ranges && task.total_bytes.is_some();
+        let if_range_clone = if_range.clone();
         let cancel = cancel_rx.clone();
         let abort = abort_rx.clone();
         let queue_ref = Arc::clone(&queue);
@@ -491,6 +631,7 @@ async fn execute_transfer(
                 file_ref,
                 seg_clone,
                 supports_ranges,
+                if_range_clone,
                 cancel,
                 abort,
                 queue_ref,
@@ -499,7 +640,7 @@ async fn execute_transfer(
         }));
     }
 
-    let mut first_error: Option<String> = None;
+    let mut first_error: Option<SegmentOutcomeError> = None;
     for h in handles {
         match h.await {
             Ok(Ok(())) => {}
@@ -508,7 +649,7 @@ async fn execute_transfer(
                 let _ = abort_tx.send(true);
             }
             Err(e) if first_error.is_none() => {
-                first_error = Some(format!("Worker panicked: {e}"));
+                first_error = Some(SegmentOutcomeError::Fatal(format!("Worker panicked: {e}")));
                 let _ = abort_tx.send(true);
             }
             _ => {}
@@ -520,19 +661,23 @@ async fn execute_transfer(
     sync_task_progress(state, &task.id, &progress).await;
 
     if *cancel_rx.borrow() {
-        return Ok(task.filename.clone());
+        return Ok(TransferOutcome::Finished(task.filename.clone()));
     }
     if let Some(err) = first_error {
-        return Err(err);
+        return match err {
+            SegmentOutcomeError::ResourceChanged => Ok(TransferOutcome::ResourceChanged),
+            SegmentOutcomeError::Fatal(msg) => Err(msg),
+        };
     }
 
     drop(shared_file);
     let finalized = finalize_part_file(&part_path, &final_path).await?;
-    Ok(finalized
+    let final_name = finalized
         .file_name()
         .and_then(|n| n.to_str())
         .map(ToString::to_string)
-        .unwrap_or_else(|| task.filename.clone()))
+        .unwrap_or_else(|| task.filename.clone());
+    Ok(TransferOutcome::Finished(final_name))
 }
 
 struct QueueState {
@@ -701,9 +846,15 @@ impl ConnectionQueue {
     }
 }
 
+enum SegmentOutcomeError {
+    ResourceChanged,
+    Fatal(String),
+}
+
 struct SegmentAttemptError {
     message: String,
     retryable: bool,
+    resource_changed: bool,
     status: Option<reqwest::StatusCode>,
     retry_after_secs: Option<u64>,
 }
@@ -713,7 +864,18 @@ impl SegmentAttemptError {
         Self {
             message,
             retryable: false,
+            resource_changed: false,
             status: None,
+            retry_after_secs: None,
+        }
+    }
+
+    fn resource_changed() -> Self {
+        Self {
+            message: "Remote file changed (If-Range mismatch)".to_string(),
+            retryable: false,
+            resource_changed: true,
+            status: Some(reqwest::StatusCode::OK),
             retry_after_secs: None,
         }
     }
@@ -753,10 +915,11 @@ async fn download_segment(
     file: Arc<PositionalFile>,
     seg: SegmentProgress,
     supports_ranges: bool,
+    if_range: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
     mut abort_rx: watch::Receiver<bool>,
     queue: Arc<ConnectionQueue>,
-) -> Result<(), String> {
+) -> Result<(), SegmentOutcomeError> {
     let mut current_offset = seg.start_byte + seg.downloaded_bytes;
     let mut write_buf = Vec::with_capacity(WRITE_BUFFER_CAPACITY);
     let mut attempt: u32 = 0;
@@ -779,6 +942,7 @@ async fn download_segment(
             &file,
             &seg,
             supports_ranges,
+            if_range.as_deref(),
             &mut current_offset,
             &mut write_buf,
             &mut cancel_rx,
@@ -792,9 +956,10 @@ async fn download_segment(
                 queue.on_segment_completed();
                 return Ok(());
             }
+            Err(err) if err.resource_changed => return Err(SegmentOutcomeError::ResourceChanged),
             Err(err) if err.status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
                 if rate_limit_attempts >= MAX_RATE_LIMIT_RETRIES {
-                    return Err(err.message);
+                    return Err(SegmentOutcomeError::Fatal(err.message));
                 }
                 rate_limit_attempts += 1;
                 let _ = queue.on_rate_limited(err.retry_after_secs);
@@ -804,7 +969,7 @@ async fn download_segment(
                     attempt = 0;
                 }
                 if attempt >= MAX_SEGMENT_RETRIES {
-                    return Err(err.message);
+                    return Err(SegmentOutcomeError::Fatal(err.message));
                 }
                 attempt += 1;
                 let backoff = compute_retry_delay(
@@ -827,7 +992,7 @@ async fn download_segment(
                     }
                 }
             }
-            Err(err) => return Err(err.message),
+            Err(err) => return Err(SegmentOutcomeError::Fatal(err.message)),
         }
     }
 }
@@ -840,6 +1005,7 @@ async fn attempt_segment_transfer(
     file: &Arc<PositionalFile>,
     seg: &SegmentProgress,
     supports_ranges: bool,
+    if_range: Option<&str>,
     current_offset: &mut u64,
     write_buf: &mut Vec<u8>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -854,21 +1020,30 @@ async fn attempt_segment_transfer(
             return Ok(());
         }
         req = req.header(RANGE, format!("bytes={}-{}", *current_offset, seg.end_byte));
+        if let Some(validator) = if_range {
+            req = req.header(IF_RANGE, validator);
+        }
     }
 
     let resp = req.send().await.map_err(|e| SegmentAttemptError {
         message: format!("Segment {} request failed: {e}", seg.index),
         retryable: supports_ranges || *current_offset == 0,
+        resource_changed: false,
         status: None,
         retry_after_secs: None,
     })?;
 
     let status = resp.status();
+    if supports_ranges && if_range.is_some() && status == reqwest::StatusCode::OK {
+        return Err(SegmentAttemptError::resource_changed());
+    }
+
     let retry_after_secs = parse_retry_after_seconds(resp.headers().get(RETRY_AFTER));
     validate_segment_response_status(seg.index, status, supports_ranges).map_err(|msg| {
         SegmentAttemptError {
             message: msg,
             retryable: is_retryable_status(status),
+            resource_changed: false,
             status: Some(status),
             retry_after_secs,
         }
@@ -906,6 +1081,7 @@ async fn attempt_segment_transfer(
                 return Err(SegmentAttemptError {
                     message: format!("Stream read error: {e}"),
                     retryable: supports_ranges || *current_offset == 0,
+                    resource_changed: false,
                     status: None,
                     retry_after_secs: None,
                 });
@@ -945,6 +1121,23 @@ async fn attempt_segment_transfer(
     }
 
     flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+
+    let ended_prematurely = supports_ranges && *current_offset <= seg.end_byte;
+    if ended_prematurely {
+        return Err(SegmentAttemptError {
+            message: format!(
+                "Segment {} ended early at byte {} (expected through {})",
+                seg.index,
+                current_offset.saturating_sub(1),
+                seg.end_byte
+            ),
+            retryable: true,
+            resource_changed: false,
+            status: None,
+            retry_after_secs: None,
+        });
+    }
+
     progress.mark_segment_completed(seg.index);
 
     Ok(())
@@ -1185,18 +1378,20 @@ fn validate_segment_response_status(
     Ok(())
 }
 
-fn emit_task(app: &AppHandle, task: &DownloadTask) {
-    let _ = app.emit(PROGRESS_EVENT, task);
+fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(PROGRESS_EVENT, task);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segments, compute_retry_delay, is_part_file_valid_for_resume, is_retryable_status,
-        mark_task_completed, parse_content_disposition_filename, parse_retry_after_seconds,
-        percent_decode, reset_task_progress, sanitize_filename, supports_ranged_resume,
-        validate_segment_response_status, write_vec_at_offset, ConnectionQueue, PositionalFile,
-        TransferProgress,
+        build_segments, compute_retry_delay, if_range_validator, is_part_file_valid_for_resume,
+        is_retryable_status, mark_task_completed, parse_content_disposition_filename,
+        parse_retry_after_seconds, percent_decode, reset_task_progress, sanitize_filename,
+        supports_ranged_resume, validate_segment_response_status, write_vec_at_offset,
+        ConnectionQueue, PositionalFile, TransferProgress,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use reqwest::header::HeaderValue;
@@ -1236,6 +1431,8 @@ mod tests {
             supports_ranges: false,
             connections: 1,
             segments,
+            etag: None,
+            last_modified: None,
             error_message: None,
             created_at: "0".to_string(),
         };
@@ -1307,6 +1504,8 @@ mod tests {
             supports_ranges: false,
             connections: 1,
             segments,
+            etag: None,
+            last_modified: None,
             error_message: None,
             created_at: "0".to_string(),
         };
@@ -1385,6 +1584,8 @@ mod tests {
             supports_ranges: true,
             connections: 4,
             segments,
+            etag: None,
+            last_modified: None,
             error_message: None,
             created_at: "0".to_string(),
         };
@@ -1447,5 +1648,18 @@ mod tests {
         assert!(written[192..256].iter().all(|&b| b == 4));
 
         let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+
+    #[test]
+    fn if_range_validator_prefers_strong_etag_then_last_modified() {
+        assert_eq!(
+            if_range_validator(Some("\"strong-1\""), Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some("\"strong-1\"")
+        );
+        assert_eq!(
+            if_range_validator(Some("W/\"weak-1\""), Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(if_range_validator(Some("W/\"weak-1\""), None), None);
     }
 }

@@ -1,0 +1,557 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kinetixdm_lib::commands::downloads::{
+    create_and_enqueue_download, pause_download_by_id, remove_download_by_id,
+    resume_download_by_id,
+};
+use kinetixdm_lib::db::Database;
+use kinetixdm_lib::models::{AddDownloadRequest, AppSettings, AppState, DownloadStatus, DownloadTask};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
+
+#[derive(Clone, Debug)]
+struct LoggedRequest {
+    method: String,
+    range: Option<String>,
+    if_range: Option<String>,
+}
+
+struct MockServerState {
+    payload: Vec<u8>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    supports_ranges: bool,
+    content_disposition: Option<String>,
+    chunk_size: usize,
+    chunk_delay: Option<Duration>,
+    rate_limit_429_remaining: AtomicUsize,
+    requests: std::sync::Mutex<Vec<LoggedRequest>>,
+}
+
+impl MockServerState {
+    fn new(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            etag: Some("\"v1-etag\"".to_string()),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            supports_ranges: true,
+            content_disposition: None,
+            chunk_size: 32 * 1024,
+            chunk_delay: None,
+            rate_limit_429_remaining: AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+async fn start_mock_server(server_state: Arc<RwLock<MockServerState>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state_ref = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let _ = handle_connection(stream, state_ref).await;
+            });
+        }
+    });
+
+    addr
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    server_state: Arc<RwLock<MockServerState>>,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 32 * 1024 {
+            return Ok(());
+        }
+    }
+
+    let raw_req = String::from_utf8_lossy(&buf);
+    let mut lines = raw_req.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let method = request_line.split_whitespace().next().unwrap_or("GET").to_string();
+
+    let mut range_hdr: Option<String> = None;
+    let mut if_range_hdr: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("range") {
+                range_hdr = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("if-range") {
+                if_range_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let (
+        payload,
+        etag,
+        last_modified,
+        supports_ranges,
+        content_disposition,
+        chunk_size,
+        chunk_delay,
+        send_429,
+    ) = {
+        let guard = server_state.read().await;
+        guard.requests.lock().unwrap().push(LoggedRequest {
+            method: method.clone(),
+            range: range_hdr.clone(),
+            if_range: if_range_hdr.clone(),
+        });
+        let hit_429 = method == "GET"
+            && guard
+                .rate_limit_429_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > 0 {
+                        Some(v - 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok();
+        (
+            guard.payload.clone(),
+            guard.etag.clone(),
+            guard.last_modified.clone(),
+            guard.supports_ranges,
+            guard.content_disposition.clone(),
+            guard.chunk_size.max(1024),
+            guard.chunk_delay,
+            hit_429,
+        )
+    };
+
+    if send_429 {
+        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let total = payload.len();
+    let mut extra_headers = String::new();
+    if let Some(tag) = &etag {
+        extra_headers.push_str(&format!("ETag: {tag}\r\n"));
+    }
+    if let Some(lm) = &last_modified {
+        extra_headers.push_str(&format!("Last-Modified: {lm}\r\n"));
+    }
+    if let Some(cd) = &content_disposition {
+        extra_headers.push_str(&format!("Content-Disposition: {cd}\r\n"));
+    }
+    if supports_ranges {
+        extra_headers.push_str("Accept-Ranges: bytes\r\n");
+    }
+
+    if method == "HEAD" {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{extra_headers}Connection: close\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let if_range_matches = match if_range_hdr.as_deref() {
+        Some(val) => {
+            etag.as_deref() == Some(val) || last_modified.as_deref() == Some(val)
+        }
+        None => true,
+    };
+
+    if supports_ranges && if_range_matches {
+        if let Some(range_val) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
+            if let Some((start_s, end_s)) = range_val.split_once('-') {
+                let start = start_s.parse::<usize>().unwrap_or(0);
+                let end = if end_s.is_empty() {
+                    total.saturating_sub(1)
+                } else {
+                    end_s.parse::<usize>().unwrap_or(total.saturating_sub(1))
+                };
+                if start < total && start <= end {
+                    let clamped_end = end.min(total - 1);
+                    let slice = &payload[start..=clamped_end];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    stream.write_all(header.as_bytes()).await?;
+                    write_chunked(&mut stream, slice, chunk_size, chunk_delay).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{extra_headers}Connection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes()).await?;
+    write_chunked(&mut stream, &payload, chunk_size, chunk_delay).await?;
+    Ok(())
+}
+
+async fn write_chunked(
+    stream: &mut TcpStream,
+    data: &[u8],
+    chunk_size: usize,
+    delay: Option<Duration>,
+) -> std::io::Result<()> {
+    for chunk in data.chunks(chunk_size) {
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if stream.write_all(chunk).await.is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kinetixdm_it_{label}_{unique}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| seed.wrapping_add((i % 251) as u8).wrapping_mul(31))
+        .collect()
+}
+
+async fn wait_for_task<F>(state: &Arc<AppState>, id: &str, timeout: Duration, pred: F) -> DownloadTask
+where
+    F: Fn(&DownloadTask) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        {
+            let tasks = state.tasks.read().await;
+            if let Some(t) = tasks.iter().find(|t| t.id == id) {
+                if pred(t) {
+                    return t.clone();
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for task {id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_connection_range_download_reconstructs_exact_payload() {
+    let payload = build_pattern_bytes(1024 * 1024 + 137, 7);
+    let server_state = Arc::new(RwLock::new(MockServerState {
+        content_disposition: Some("attachment; filename=\"payload%20test.bin\"".to_string()),
+        ..MockServerState::new(payload.clone())
+    }));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("multi");
+    let db_path = temp_dir.join("kinetix.db");
+    let db = Arc::new(Database::open_path(&db_path).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+    {
+        let mut settings = state.settings.write().await;
+        *settings = AppSettings {
+            default_save_dir: temp_dir.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+    }
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/files/raw.bin"),
+            filename: None,
+            save_dir: None,
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(created.filename, "payload test.bin");
+    assert_eq!(created.connections, 4);
+    assert_eq!(created.etag.as_deref(), Some("\"v1-etag\""));
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+
+    assert_eq!(completed.status, DownloadStatus::Completed, "err={:?}", completed.error_message);
+    assert_eq!(completed.downloaded_bytes as usize, payload.len());
+
+    let disk_bytes = tokio::fs::read(temp_dir.join(&completed.filename))
+        .await
+        .unwrap();
+    assert_eq!(disk_bytes, payload);
+
+    // Confirm If-Range header was sent on GET segment requests.
+    let logged = server_state.read().await.requests.lock().unwrap().clone();
+    assert!(logged.iter().any(|r| {
+        r.method == "GET" && r.range.is_some() && r.if_range.as_deref() == Some("\"v1-etag\"")
+    }));
+
+    // Confirm SQLite persisted completion.
+    let reopened = Database::open_path(&db_path).unwrap();
+    let persisted = reopened.load_tasks_and_recover().unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].status, DownloadStatus::Completed);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_fallback_downloads_when_ranges_unsupported() {
+    let payload = build_pattern_bytes(300 * 1024, 19);
+    let server_state = Arc::new(RwLock::new(MockServerState {
+        supports_ranges: false,
+        ..MockServerState::new(payload.clone())
+    }));
+    let addr = start_mock_server(server_state).await;
+
+    let temp_dir = make_temp_dir("single");
+    let state = Arc::new(AppState::new());
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/stream.iso"),
+            filename: None,
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(8),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(created.connections, 1);
+    assert!(!created.supports_ranges);
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(completed.status, DownloadStatus::Completed);
+
+    let disk_bytes = tokio::fs::read(temp_dir.join(&completed.filename))
+        .await
+        .unwrap();
+    assert_eq!(disk_bytes, payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_and_resume_across_simulated_restart_via_sqlite() {
+    let payload = build_pattern_bytes(512 * 1024, 42);
+    let server_state = Arc::new(RwLock::new(MockServerState {
+        chunk_size: 16 * 1024,
+        chunk_delay: Some(Duration::from_millis(35)),
+        ..MockServerState::new(payload.clone())
+    }));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("restart");
+    let db_path = temp_dir.join("kinetix.db");
+    let task_id = {
+        let db = Arc::new(Database::open_path(&db_path).unwrap());
+        let state = Arc::new(AppState::from_database(db).unwrap());
+        let created = create_and_enqueue_download(
+            None,
+            Arc::clone(&state),
+            AddDownloadRequest {
+                url: format!("http://{addr}/big.bin"),
+                filename: Some("big.bin".to_string()),
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: Some(4),
+                speed_limit_bps: None,
+                sha256_expected: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+            t.downloaded_bytes > 0
+        })
+        .await;
+        pause_download_by_id(&state, &created.id).await.unwrap();
+
+        let paused = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+            t.status == DownloadStatus::Paused
+        })
+        .await;
+        assert!(paused.downloaded_bytes > 0);
+        assert!(paused.downloaded_bytes < payload.len() as u64);
+        created.id
+    };
+
+    // Speed up remainder and simulate app restart with a fresh Database + AppState.
+    server_state.write().await.chunk_delay = None;
+    let db2 = Arc::new(Database::open_path(&db_path).unwrap());
+    let state2 = Arc::new(AppState::from_database(db2).unwrap());
+    assert!(resume_download_by_id(None, Arc::clone(&state2), task_id.clone())
+        .await
+        .unwrap());
+
+    let completed = wait_for_task(&state2, &task_id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(completed.status, DownloadStatus::Completed, "err={:?}", completed.error_message);
+
+    let disk_bytes = tokio::fs::read(temp_dir.join("big.bin")).await.unwrap();
+    assert_eq!(disk_bytes, payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn etag_mismatch_on_resume_restarts_cleanly_with_new_payload() {
+    let payload_v1 = build_pattern_bytes(512 * 1024, 3);
+    let payload_v2 = build_pattern_bytes(600 * 1024, 99);
+    let server_state = Arc::new(RwLock::new(MockServerState {
+        chunk_size: 16 * 1024,
+        chunk_delay: Some(Duration::from_millis(35)),
+        ..MockServerState::new(payload_v1.clone())
+    }));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("etag_change");
+    let state = Arc::new(AppState::new());
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/release.bin"),
+            filename: Some("release.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let _ = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        t.downloaded_bytes > 0
+    })
+    .await;
+    pause_download_by_id(&state, &created.id).await.unwrap();
+    let _ = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        t.status == DownloadStatus::Paused
+    })
+    .await;
+
+    // Server swaps file and ETag while paused.
+    {
+        let mut srv = server_state.write().await;
+        srv.payload = payload_v2.clone();
+        srv.etag = Some("\"v2-etag\"".to_string());
+        srv.chunk_delay = None;
+    }
+
+    assert!(resume_download_by_id(None, Arc::clone(&state), created.id.clone())
+        .await
+        .unwrap());
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(completed.status, DownloadStatus::Completed, "err={:?}", completed.error_message);
+    assert_eq!(completed.etag.as_deref(), Some("\"v2-etag\""));
+
+    let disk_bytes = tokio::fs::read(temp_dir.join("release.bin")).await.unwrap();
+    assert_eq!(disk_bytes, payload_v2);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handles_429_retry_after_and_clean_remove_with_file_delete() {
+    let payload = build_pattern_bytes(320 * 1024, 55);
+    let server_state = Arc::new(RwLock::new(MockServerState::new(payload.clone())));
+    server_state
+        .write()
+        .await
+        .rate_limit_429_remaining
+        .store(2, Ordering::SeqCst);
+    let addr = start_mock_server(server_state).await;
+
+    let temp_dir = make_temp_dir("429_remove");
+    let db_path = temp_dir.join("kinetix.db");
+    let db = Arc::new(Database::open_path(&db_path).unwrap());
+    let state = Arc::new(AppState::from_database(db).unwrap());
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/limited.bin"),
+            filename: Some("limited.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(15), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(completed.status, DownloadStatus::Completed, "err={:?}", completed.error_message);
+
+    let file_path = temp_dir.join("limited.bin");
+    assert_eq!(tokio::fs::read(&file_path).await.unwrap(), payload);
+
+    remove_download_by_id(&state, &created.id, true).await.unwrap();
+    assert!(!file_path.exists());
+    assert!(state.tasks.read().await.is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
