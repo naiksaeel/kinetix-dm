@@ -253,10 +253,11 @@ pub async fn remove_download_by_id(
 
     state.db.delete_task_async(id.to_string()).await?;
 
+    if let Some(ref mut rx) = done_rx {
+        wait_for_task_shutdown(rx).await;
+    }
+
     if delete_file {
-        if let Some(ref mut rx) = done_rx {
-            wait_for_task_shutdown(rx).await;
-        }
         if let Some(task) = removed {
             let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
             let part_path = part_file_path(&task.save_dir, &task.filename);

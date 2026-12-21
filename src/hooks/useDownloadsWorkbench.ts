@@ -5,7 +5,11 @@ import type {
   AppSettings,
   DownloadTask,
 } from "@/types/download";
-import { upsertTask } from "@/utils/downloadFilters";
+import {
+  applyProgressUpdate,
+  shouldNotifyCompleted,
+  upsertTask,
+} from "@/utils/downloadFilters";
 import { formatError } from "@/utils/format";
 
 export function useDownloadsWorkbench() {
@@ -14,6 +18,7 @@ export function useDownloadsWorkbench() {
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
+  const removedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let active = true;
@@ -45,8 +50,17 @@ export function useDownloadsWorkbench() {
     void tauriApi
       .onDownloadProgress((updated) => {
         if (!active) return;
-        setTasks((prev) => upsertTask(prev, updated, true));
-        if (updated.status === "completed" && !seenCompletedRef.current.has(updated.id)) {
+        const isRemovedTask = removedIdsRef.current.has(updated.id);
+        if (isRemovedTask) return;
+        setTasks((prev) =>
+          applyProgressUpdate(prev, updated, removedIdsRef.current),
+        );
+        const shouldQueueCompletion = shouldNotifyCompleted(
+          updated,
+          seenCompletedRef.current,
+          removedIdsRef.current,
+        );
+        if (shouldQueueCompletion) {
           seenCompletedRef.current.add(updated.id);
           setCompletedQueue((prev) => [...prev, updated]);
         }
@@ -79,6 +93,7 @@ export function useDownloadsWorkbench() {
 
   async function addDownload(req: AddDownloadRequest): Promise<DownloadTask> {
     const created = await tauriApi.addDownload(req);
+    removedIdsRef.current.delete(created.id);
     setActionError(null);
     setTasks((prev) => upsertTask(prev, created, false));
     return created;
@@ -97,12 +112,20 @@ export function useDownloadsWorkbench() {
   }
 
   async function removeById(id: string, deleteFile = false): Promise<boolean> {
+    const alreadyMarkedRemoved = removedIdsRef.current.has(id);
+    removedIdsRef.current.add(id);
     let removed = false;
     await runAction(async () => {
       await tauriApi.removeDownload(id, deleteFile);
+      seenCompletedRef.current.delete(id);
+      setCompletedQueue((prev) => prev.filter((t) => t.id !== id));
       setTasks((prev) => prev.filter((t) => t.id !== id));
       removed = true;
     });
+    const shouldRollbackRemovalMark = !removed && !alreadyMarkedRemoved;
+    if (shouldRollbackRemovalMark) {
+      removedIdsRef.current.delete(id);
+    }
     return removed;
   }
 

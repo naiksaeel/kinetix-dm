@@ -1,4 +1,8 @@
-import type { DownloadTask, SidebarFilter } from "@/types/download";
+import {
+  DOWNLOAD_STATUS,
+  type DownloadTask,
+  type SidebarFilter,
+} from "../types/download.ts";
 
 export function upsertTask(
   prev: DownloadTask[],
@@ -10,6 +14,29 @@ export function upsertTask(
   return overwriteExisting
     ? prev.map((t) => (t.id === incoming.id ? incoming : t))
     : prev;
+}
+
+export function applyProgressUpdate(
+  prev: DownloadTask[],
+  incoming: DownloadTask,
+  removedIds: ReadonlySet<string>,
+): DownloadTask[] {
+  const isRemovedTask = removedIds.has(incoming.id);
+  if (isRemovedTask) {
+    return prev;
+  }
+  return upsertTask(prev, incoming, true);
+}
+
+export function shouldNotifyCompleted(
+  task: DownloadTask,
+  seenCompletedIds: ReadonlySet<string>,
+  removedIds: ReadonlySet<string>,
+): boolean {
+  const isCompleted = task.status === DOWNLOAD_STATUS.COMPLETED;
+  const isAlreadySeen = seenCompletedIds.has(task.id);
+  const isRemovedTask = removedIds.has(task.id);
+  return isCompleted && !isAlreadySeen && !isRemovedTask;
 }
 
 export function computeFilterCounts(

@@ -354,6 +354,11 @@ async fn run_download_with_control(
 
         let task_snapshot = {
             let mut tasks = state.tasks.write().await;
+            if !state.is_current_run(&id, run_id) {
+                drop(tasks);
+                remove_cancel_token_if_run(&state, &id, run_id).await;
+                return;
+            }
             let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
                 drop(tasks);
                 remove_cancel_token_if_run(&state, &id, run_id).await;
@@ -379,9 +384,21 @@ async fn run_download_with_control(
         };
 
         let _ = state.db.update_task_if_exists_async(task_snapshot.clone()).await;
+        if !state.is_current_run(&id, run_id) {
+            remove_cancel_token_if_run(&state, &id, run_id).await;
+            return;
+        }
         emit_task(app.as_ref(), &task_snapshot);
 
-        match execute_transfer(app.as_ref(), &state, &task_snapshot, cancel_rx.clone()).await {
+        match execute_transfer(
+            app.as_ref(),
+            &state,
+            &task_snapshot,
+            run_id,
+            cancel_rx.clone(),
+        )
+        .await
+        {
             Ok(TransferOutcome::Finished(final_name)) => break Ok(final_name),
             Ok(TransferOutcome::ResourceChanged) if !restarted_on_change => {
                 restarted_on_change = true;
@@ -602,6 +619,7 @@ async fn execute_transfer(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     task: &DownloadTask,
+    run_id: u64,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<TransferOutcome, String> {
     let save_dir = PathBuf::from(&task.save_dir);
@@ -653,6 +671,9 @@ async fn execute_transfer(
                     let mut snapshot = None;
                     {
                         let mut tasks = ticker_state.tasks.write().await;
+                        if !ticker_state.is_current_run(&ticker_id, run_id) {
+                            break;
+                        }
                         if let Some(t) = tasks.iter_mut().find(|t| t.id == ticker_id) {
                             let downloaded = ticker_progress.apply_to_task(t);
                             let delta = downloaded.saturating_sub(last_bytes);
@@ -670,6 +691,9 @@ async fn execute_transfer(
                         }
                     }
                     if let Some(t) = snapshot {
+                        if !ticker_state.is_current_run(&ticker_id, run_id) {
+                            break;
+                        }
                         emit_task(ticker_app.as_ref(), &t);
                         if tick_count % DB_CHECKPOINT_TICKS == 0 {
                             let _ = ticker_state.db.update_task_if_exists_async(t).await;
@@ -745,7 +769,9 @@ async fn execute_transfer(
 
     let _ = done_tx.send(true);
     let _ = ticker_handle.await;
-    sync_task_progress(state, &task.id, &progress).await;
+    if state.is_current_run(&task.id, run_id) {
+        sync_task_progress(state, &task.id, &progress).await;
+    }
 
     if *cancel_rx.borrow() {
         return Ok(TransferOutcome::Finished(task.filename.clone()));

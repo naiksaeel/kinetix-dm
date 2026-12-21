@@ -609,6 +609,54 @@ async fn active_removal_waits_for_worker_shutdown_and_deletes_part_file() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_removal_without_file_delete_waits_for_worker_shutdown() {
+    let payload = build_pattern_bytes(512 * 1024, 91);
+    let server_state = Arc::new(RwLock::new(MockServerState {
+        chunk_size: 16 * 1024,
+        chunk_delay: Some(Duration::from_millis(40)),
+        ..MockServerState::new(payload)
+    }));
+    let addr = start_mock_server(server_state).await;
+
+    let temp_dir = make_temp_dir("active_remove_keep_file");
+    let db_path = temp_dir.join("kinetix.db");
+    let db = Arc::new(Database::open_path(&db_path).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/keep.bin"),
+            filename: Some("keep.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let part_path = temp_dir.join("keep.bin.part");
+    let _ = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        t.downloaded_bytes > 0 && part_path.exists()
+    })
+    .await;
+
+    remove_download_by_id(&state, &created.id, false).await.unwrap();
+    assert!(
+        !state.cancel_tokens.read().await.contains_key(&created.id),
+        "worker control token should be cleared before remove_download_by_id returns"
+    );
+    assert!(part_path.exists(), ".part file should be preserved when delete_file is false");
+    assert!(state.tasks.read().await.is_empty());
+    assert!(db.load_tasks_and_recover().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_ranged_file_completes_without_range_416() {
     let server_state = Arc::new(RwLock::new(MockServerState::new(Vec::new())));
