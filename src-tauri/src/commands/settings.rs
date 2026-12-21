@@ -34,6 +34,9 @@ pub async fn update_settings(
         let mut current = state.settings.write().await;
         *current = sanitized.clone();
     }
+    state
+        .global_limiter
+        .set_rate(sanitized.global_speed_limit_bps);
     promote_queued_downloads(Some(app), Arc::clone(state.inner())).await;
     Ok(sanitized)
 }

@@ -1,3 +1,5 @@
+pub mod limiter;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::sync::watch;
 
+use crate::engine::limiter::{acquire_rate_limit, TokenBucketLimiter};
 use crate::models::{
     ActiveTaskControl, AppState, DownloadStatus, DownloadTask, SegmentProgress,
 };
@@ -784,6 +787,11 @@ async fn execute_transfer(
 
     let mut handles = Vec::with_capacity(task.segments.len());
     let expected_total = task.total_bytes;
+    let global_limiter = Arc::clone(&state.global_limiter);
+    let task_limiter = task
+        .speed_limit_bps
+        .filter(|&bps| bps > 0)
+        .map(|bps| Arc::new(TokenBucketLimiter::new(Some(bps))));
     for seg in &task.segments {
         if seg.status == DownloadStatus::Completed {
             continue;
@@ -797,6 +805,8 @@ async fn execute_transfer(
         let cancel = cancel_rx.clone();
         let abort = abort_rx.clone();
         let queue_ref = Arc::clone(&queue);
+        let global_limiter_ref = Arc::clone(&global_limiter);
+        let task_limiter_ref = task_limiter.clone();
 
         handles.push(tokio::spawn(async move {
             download_segment(
@@ -811,6 +821,8 @@ async fn execute_transfer(
                 cancel,
                 abort,
                 queue_ref,
+                global_limiter_ref,
+                task_limiter_ref,
             )
             .await
         }));
@@ -1105,6 +1117,8 @@ async fn download_segment(
     mut cancel_rx: watch::Receiver<bool>,
     mut abort_rx: watch::Receiver<bool>,
     queue: Arc<ConnectionQueue>,
+    global_limiter: Arc<TokenBucketLimiter>,
+    task_limiter: Option<Arc<TokenBucketLimiter>>,
 ) -> Result<(), SegmentOutcomeError> {
     let mut current_offset = seg.start_byte + seg.downloaded_bytes;
     let mut write_buf = Vec::with_capacity(WRITE_BUFFER_CAPACITY);
@@ -1134,6 +1148,8 @@ async fn download_segment(
             &mut write_buf,
             &mut cancel_rx,
             &mut abort_rx,
+            &global_limiter,
+            task_limiter.as_deref(),
         )
         .await;
         drop(_permit);
@@ -1198,6 +1214,8 @@ async fn attempt_segment_transfer(
     write_buf: &mut Vec<u8>,
     cancel_rx: &mut watch::Receiver<bool>,
     abort_rx: &mut watch::Receiver<bool>,
+    global_limiter: &TokenBucketLimiter,
+    task_limiter: Option<&TokenBucketLimiter>,
 ) -> Result<(), SegmentAttemptError> {
     write_buf.clear();
 
@@ -1337,6 +1355,19 @@ async fn attempt_segment_transfer(
                 "Segment {} exceeded boundary (end byte {})",
                 seg.index, seg.end_byte
             )));
+        }
+
+        let rate_allowed = acquire_rate_limit(
+            global_limiter,
+            task_limiter,
+            bytes.len() as u64,
+            cancel_rx,
+            abort_rx,
+        )
+        .await;
+        if !rate_allowed {
+            let _ = flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await;
+            return Ok(());
         }
 
         let buffer_would_overflow =
@@ -1774,6 +1805,7 @@ mod tests {
             supports_ranges: false,
             connections: 1,
             requested_connections: Some(8),
+            speed_limit_bps: None,
             segments,
             etag: None,
             last_modified: None,
@@ -1848,6 +1880,7 @@ mod tests {
             supports_ranges: false,
             connections: 1,
             requested_connections: Some(8),
+            speed_limit_bps: None,
             segments,
             etag: None,
             last_modified: None,
@@ -1937,6 +1970,7 @@ mod tests {
             supports_ranges: true,
             connections: 4,
             requested_connections: Some(4),
+            speed_limit_bps: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2033,6 +2067,7 @@ mod tests {
             supports_ranges: true,
             connections: 8,
             requested_connections: Some(8),
+            speed_limit_bps: None,
             segments: build_segments(Some(2 * 1024 * 1024), 8, true),
             etag: Some("\"v1\"".to_string()),
             last_modified: None,
@@ -2147,6 +2182,7 @@ mod tests {
             supports_ranges: true,
             connections: 2,
             requested_connections: Some(2),
+            speed_limit_bps: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2201,6 +2237,7 @@ mod tests {
             supports_ranges: true,
             connections: 1,
             requested_connections: Some(1),
+            speed_limit_bps: None,
             segments: build_segments(Some(1024), 1, true),
             etag: None,
             last_modified: None,

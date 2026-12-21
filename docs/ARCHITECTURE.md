@@ -46,7 +46,8 @@ src-tauri/src/
 │   ├── mod.rs
 │   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
-│   └── mod.rs           # probe_url, build_segments, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+│   ├── mod.rs           # probe_url, build_segments, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+│   └── limiter.rs       # Global & per-download debt-based async token-bucket rate limiter
 ├── queue/
 │   ├── mod.rs
 │   └── scheduler.rs     # QueueScheduler enforcing max_concurrent_downloads with FIFO promotion
@@ -60,8 +61,7 @@ src-tauri/src/
 ├── engine/
 │   ├── probe.rs         # Split probe helpers (optional refactor)
 │   ├── downloader.rs    # Multi-segment coordinator & work-stealing
-│   ├── segment.rs       # Segment worker loop & retry backoff
-│   └── limiter.rs       # Global & per-task async token bucket
+│   └── segment.rs       # Segment worker loop & retry backoff
 └── tray/
     └── mod.rs           # Windows system tray & clipboard monitor
 ```

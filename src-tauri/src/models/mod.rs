@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::engine::limiter::TokenBucketLimiter;
 use crate::queue::QueueScheduler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -71,6 +72,8 @@ pub struct DownloadTask {
     pub connections: usize,
     #[serde(default)]
     pub requested_connections: Option<usize>,
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub etag: Option<String>,
@@ -87,9 +90,8 @@ pub struct AddDownloadRequest {
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub connections: Option<usize>,
-    // Reserved for Phase 4 per-download rate limiting & SHA-256 verification.
-    #[allow(dead_code)]
     pub speed_limit_bps: Option<u64>,
+    // Reserved for Phase 4 SHA-256 verification.
     #[allow(dead_code)]
     pub sha256_expected: Option<String>,
 }
@@ -134,6 +136,7 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub cancel_tokens: RwLock<HashMap<String, ActiveTaskControl>>,
     pub queue: QueueScheduler,
+    pub global_limiter: Arc<TokenBucketLimiter>,
     pub client: reqwest::Client,
     pub db: Arc<Database>,
     next_id: AtomicU64,
@@ -155,11 +158,14 @@ impl AppState {
         let db = Arc::new(
             Database::open_in_memory().expect("failed to initialize in-memory SQLite database"),
         );
+        let default_settings = AppSettings::default();
+        let initial_limit = default_settings.global_speed_limit_bps;
         Self {
             tasks: RwLock::new(Vec::new()),
-            settings: RwLock::new(AppSettings::default()),
+            settings: RwLock::new(default_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
             queue: QueueScheduler::new(),
+            global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(1),
@@ -172,11 +178,13 @@ impl AppState {
         let recovered_tasks = db.load_tasks_and_recover()?;
         let loaded_settings = db.load_settings()?.unwrap_or_default();
         let initial_seq = (recovered_tasks.len() as u64).saturating_add(1);
+        let initial_limit = loaded_settings.global_speed_limit_bps;
         Ok(Self {
             tasks: RwLock::new(recovered_tasks),
             settings: RwLock::new(loaded_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
             queue: QueueScheduler::new(),
+            global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(initial_seq),

@@ -932,3 +932,100 @@ async fn queue_enforces_max_concurrent_and_promotes_pending_automatically() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limiter_enforces_global_and_per_download_caps_and_persists_limit() {
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("rate_limiter_caps");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    // 1. Global cap at 256 KiB/s across 4 segments should take ~1.0 s for 256 KiB.
+    state.global_limiter.set_rate(Some(256 * 1024));
+    let global_start = std::time::Instant::now();
+    let global_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/global.bin"),
+            filename: Some("global.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let global_done = wait_for_task(&state, &global_task.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let global_elapsed = global_start.elapsed();
+    assert_eq!(
+        global_done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        global_done.error_message
+    );
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("global.bin")).await.unwrap(),
+        payload
+    );
+    assert!(
+        global_elapsed >= Duration::from_millis(850) && global_elapsed <= Duration::from_millis(2500),
+        "expected ~1s under 256 KiB/s global cap, got {:?}",
+        global_elapsed
+    );
+
+    // 2. Per-download cap tighter than global cap should bind and persist in SQLite.
+    state.global_limiter.set_rate(Some(1024 * 1024));
+    let per_dl_start = std::time::Instant::now();
+    let per_dl_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/per_dl.bin"),
+            filename: Some("per_dl.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: Some(256 * 1024),
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let per_dl_done = wait_for_task(&state, &per_dl_task.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let per_dl_elapsed = per_dl_start.elapsed();
+    assert_eq!(
+        per_dl_done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        per_dl_done.error_message
+    );
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("per_dl.bin")).await.unwrap(),
+        payload
+    );
+    assert!(
+        per_dl_elapsed >= Duration::from_millis(850) && per_dl_elapsed <= Duration::from_millis(2500),
+        "expected ~1s under 256 KiB/s per-download cap, got {:?}",
+        per_dl_elapsed
+    );
+
+    let persisted = db.load_tasks_and_recover().unwrap();
+    let saved = persisted.iter().find(|t| t.id == per_dl_task.id).unwrap();
+    assert_eq!(saved.speed_limit_bps, Some(256 * 1024));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
