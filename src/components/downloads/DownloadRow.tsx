@@ -15,6 +15,10 @@ import {
   type DownloadTask,
 } from "@/types/download";
 import { formatBytes, formatEta, formatSpeed } from "@/utils/format";
+import {
+  PAUSABLE_STATUSES,
+  RESUMABLE_STATUSES,
+} from "@/utils/keyboardShortcuts";
 
 interface DownloadRowProps {
   task: DownloadTask;
@@ -49,6 +53,8 @@ export function DownloadRow({
 }: DownloadRowProps) {
   const isCompleted = task.status === DOWNLOAD_STATUS.COMPLETED;
   const isDownloading = task.status === DOWNLOAD_STATUS.DOWNLOADING;
+  const canPause = PAUSABLE_STATUSES.has(task.status);
+  const canResume = RESUMABLE_STATUSES.has(task.status);
   const hasKnownTotal = task.totalBytes !== null && task.totalBytes > 0;
   const isUnknownStreaming = task.totalBytes === null && isDownloading;
   const hasDownloadedBytes = task.downloadedBytes > 0;
@@ -110,11 +116,11 @@ export function DownloadRow({
         </TableRow>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-44">
-        {isDownloading ? (
+        {canPause ? (
           <ContextMenuItem onClick={() => onPause(task.id)}>Pause</ContextMenuItem>
         ) : (
           <ContextMenuItem
-            disabled={isCompleted}
+            disabled={isCompleted || !canResume}
             onClick={() => onResume(task.id)}
           >
             Resume

@@ -23,6 +23,11 @@ export const SHORTCUT_KEY = {
   SPACE_CODE: "Space",
 } as const;
 
+export const PAUSABLE_STATUSES: ReadonlySet<DownloadStatus> = new Set([
+  DOWNLOAD_STATUS.DOWNLOADING,
+  DOWNLOAD_STATUS.QUEUED,
+]);
+
 export const RESUMABLE_STATUSES: ReadonlySet<DownloadStatus> = new Set([
   DOWNLOAD_STATUS.PAUSED,
   DOWNLOAD_STATUS.ERROR,
@@ -107,8 +112,9 @@ export function resolveWorkbenchShortcut(
       return null;
     }
 
-    const isDownloading = ctx.selectedStatus === DOWNLOAD_STATUS.DOWNLOADING;
-    if (isDownloading) {
+    const isPausable =
+      ctx.selectedStatus !== null && PAUSABLE_STATUSES.has(ctx.selectedStatus);
+    if (isPausable) {
       return { type: WORKBENCH_SHORTCUT_ACTION.PAUSE_SELECTED };
     }
 

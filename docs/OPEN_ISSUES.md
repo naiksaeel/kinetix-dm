@@ -78,6 +78,12 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `listDownloads().then(...)` replaces `tasks` via `setTasks(loaded)` rather than merging with any `download://progress` / `addDownload` updates or filtering `removedIdsRef` if events arrive before initial load resolves.
   - `DownloadCompleteModal.tsx` formats errors inline (`err instanceof Error ? ...`) instead of reusing `formatError`, and `RemoveDownloadModal.tsx` closes even when `removeDownload` fails (leaving the error only in `ErrorBanner`).
 
+- `[TODO]` **Minor UI polish in `DownloadRow`, `CategorySidebar`, `DownloadCompleteModal`, and `StatusBar`**
+  - `DownloadRow.tsx`: truncated filename cell uses `title={task.url}` instead of showing the full filename (URL is already shown in `SegmentInspector`).
+  - `CategorySidebar.tsx` / `downloadFilters.ts`: consider adding `Paused` / `Error` sidebar filters for large download lists.
+  - `DownloadCompleteModal.tsx`: reset `error` when `task?.id` changes directly without closing.
+  - `StatusBar.tsx`: prefer explicit `speedLimitBps !== null && speedLimitBps > 0` check over truthiness.
+
 ---
 
 ## 3. Documentation Sync
