@@ -27,6 +27,17 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[TODO]` **Emit `Queued` state immediately on `resume_download_by_id` (`src-tauri/src/commands/downloads.rs`)**
   - `resume_download_by_id` updates SQLite and in-memory state to `Queued`, but does not emit `download://progress` until `run_download_with_control` finishes its optional resume probe and reaches `Downloading`; on slow networks the UI continues showing `Paused` during that window.
 
+- `[TODO]` **Pause signal sent before `spawn_download_task` registers a token is silently lost (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`)**
+  - `create_and_enqueue_download` and `resume_download_by_id` claim a `run_id` before `spawn_download_task` inserts the new `ActiveTaskControl` into `cancel_tokens`. A `pause_download_by_id` arriving in that window hits no token (or the prior exiting run's token), and the new worker starts with a fresh `cancel_rx = false`.
+
+- `[TODO]` **Skip immediate `t = 0` ticker emit and guard `ResourceChanged` reprobe write (`src-tauri/src/engine/mod.rs`)**
+  - `tokio::time::interval(Duration::from_millis(150))` fires immediately on its first `.tick()`, causing `execute_transfer`'s progress ticker to emit a redundant `0 B/s` snapshot before 150 ms elapse (even if `cancel_rx` is already `true`). Consume the initial tick or set `interval.reset()` / `tokio::time::interval_at`.
+  - In `run_download_with_control`, the `ResourceChanged` branch mutates `tasks` after `probe_url_cancellable` without re-checking `state.is_current_run(&id, run_id)`.
+
+- `[TODO]` **Reuse `parse_content_range_header` in `probe_url` and enforce subrange `end` cap (`src-tauri/src/engine/mod.rs`)**
+  - `probe_url`'s `206` fallback parses `Content-Range` via `s.split('/').nth(1)` instead of reusing `parse_content_range_header`, which rejects `bytes */total` and handles whitespace cleanly.
+  - When a server returns a valid shorter subrange (e.g., `bytes 100-149/500` for a segment ending at `199`), `exceeds_segment_boundary` currently caps writes at `seg.end_byte + 1` rather than the response's advertised `end + 1`.
+
 ---
 
 ## 2. Frontend UX & Polish
@@ -40,6 +51,10 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 - `[TODO]` **Hide native spinner arrows on `type="number"` input fields (`src/components/ui/input.tsx`, `src/components/modals/AddDownloadModal.tsx`, `src/components/modals/SettingsModal.tsx`)**
   - Remove the browser/WebView2 up/down spinner arrows on numeric `Input` fields (such as connections, concurrent downloads, and speed limit inputs) using CSS (`::-webkit-inner-spin-button`, `::-webkit-outer-spin-button`, and `appearance: textfield`).
+
+- `[TODO]` **Merge `listDownloads()` with live events & reuse `formatError` in `DownloadCompleteModal` (`src/hooks/useDownloadsWorkbench.ts`, `src/components/modals/DownloadCompleteModal.tsx`, `src/components/modals/RemoveDownloadModal.tsx`)**
+  - `listDownloads().then(...)` replaces `tasks` via `setTasks(loaded)` rather than merging with any `download://progress` / `addDownload` updates or filtering `removedIdsRef` if events arrive before initial load resolves.
+  - `DownloadCompleteModal.tsx` formats errors inline (`err instanceof Error ? ...`) instead of reusing `formatError`, and `RemoveDownloadModal.tsx` closes even when `removeDownload` fails (leaving the error only in `ErrorBanner`).
 
 ---
 
