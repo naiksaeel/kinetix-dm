@@ -60,19 +60,18 @@ src-tauri/src/
     └── mod.rs           # AppState & Serde DTOs shared with TypeScript
 ```
 
-### Planned Phase 4 Expansion
+### Planned Future Refactors (Optional)
 ```text
 src-tauri/src/
-├── engine/
-│   ├── probe.rs         # Split probe helpers (optional refactor)
-│   ├── downloader.rs    # Multi-segment coordinator & work-stealing
-│   └── segment.rs       # Segment worker loop & retry backoff
-└── clipboard/           # Optional clipboard URL watcher
+└── engine/
+    ├── probe.rs         # Split probe helpers (optional refactor)
+    ├── downloader.rs    # Multi-segment coordinator & work-stealing
+    └── segment.rs       # Segment worker loop & retry backoff
 ```
 
 ## 4. SQLite Data Model (`kinetixdm.db`)
 
-- `downloads`: `id`, `url`, `final_url`, `filename`, `save_dir`, `category`, `total_bytes`, `downloaded_bytes`, `status`, `supports_ranges`, `etag`, `last_modified`, `connections`, `speed_limit_bps`, `sha256_expected`, `error_message`, `created_at`, `completed_at`.
+- `downloads`: `id`, `url`, `final_url`, `filename`, `save_dir`, `category`, `total_bytes`, `downloaded_bytes`, `status`, `supports_ranges`, `etag`, `last_modified`, `connections`, `requested_connections`, `speed_limit_bps`, `sha256_expected`, `error_message`, `created_at`, `completed_at`.
 - `segments`: `id`, `download_id`, `segment_index`, `start_byte`, `end_byte`, `current_byte`, `status`.
 - `settings`: `key`, `value` (JSON-encoded app config: `default_save_dir`, `default_connections`, `max_concurrent_downloads`, `global_speed_limit_bps`, `clipboard_watch`, `minimize_to_tray`).
 
