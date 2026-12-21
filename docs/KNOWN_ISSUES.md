@@ -135,6 +135,5 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **SHA-256 verification blocks pause/removal shutdown on large files (`src-tauri/src/engine/checksum.rs`, `src-tauri/src/engine/mod.rs`)**
   - Added `ChecksumError::Cancelled` and `compute_file_sha256_cancellable`, passing an `AtomicBool` checked on every 128 KiB read iteration. `verify_file_sha256` now accepts `cancel_rx`, signals the flag on cancellation, awaits the blocking reader so the `.part` file handle closes cleanly, and returns `TransferOutcome::Cancelled` in `execute_transfer` without deleting `.part` or finalizing.
 
-- `[TODO]` **Clipboard URL events overwrite in-progress `AddDownloadModal` input and linger after Cancel (`src/App.tsx`, `src/components/modals/AddDownloadModal.tsx`)**
-  - `hasOtherModalOpen` in `App.tsx` omits `showAddModal`, so copying a downloadable URL while the modal is already open updates `initialUrl` and overwrites the URL the user is currently typing.
-  - `AddDownloadModal.tsx` only clears `url` and `sha256` on submit, not on Cancel/close, so a cancelled clipboard-prefilled URL or pasted checksum stays populated the next time the modal opens.
+- `[DONE]` **Clipboard URL events overwrite in-progress `AddDownloadModal` input and linger after Cancel (`src/App.tsx`, `src/components/modals/AddDownloadModal.tsx`)**
+  - Passed `initialUrl={showAddModal ? null : clipboardUrl}` from `App.tsx`, gated `AddDownloadModal`'s initialization effect on the `open: false -> true` transition via `wasOpenRef` so incoming clipboard URLs never overwrite an open form, and added `resetFormFields` / `handleClose` to clear `url`, `filename`, `sha256`, and `error` on Cancel, close, or submit.

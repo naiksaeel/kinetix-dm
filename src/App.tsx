@@ -167,7 +167,7 @@ export function App() {
 
       <AddDownloadModal
         open={isAddModalOpen}
-        initialUrl={clipboardUrl}
+        initialUrl={showAddModal ? null : clipboardUrl}
         defaultConnections={settings.defaultConnections}
         defaultSaveDir={settings.defaultSaveDir}
         onClose={closeAddModal}

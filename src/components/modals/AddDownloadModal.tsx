@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,17 +41,33 @@ export function AddDownloadModal({
   );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
-      setSaveDir(defaultSaveDir);
-      setConnectionsInput(String(defaultConnections));
-      if (initialUrl) {
-        setUrl(initialUrl);
-      }
-      setError(null);
+    const isOpening = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!isOpening) {
+      return;
     }
+    setUrl(initialUrl ?? "");
+    setFilename("");
+    setSha256("");
+    setSaveDir(defaultSaveDir);
+    setConnectionsInput(String(defaultConnections));
+    setError(null);
   }, [open, initialUrl, defaultSaveDir, defaultConnections]);
+
+  function resetFormFields() {
+    setUrl("");
+    setFilename("");
+    setSha256("");
+    setError(null);
+  }
+
+  function handleClose() {
+    resetFormFields();
+    onClose();
+  }
 
   async function handleBrowseFolder() {
     try {
@@ -101,10 +117,7 @@ export function AddDownloadModal({
         connections: parsedConnections.value,
         sha256Expected: sha256.trim() || undefined,
       });
-      setUrl("");
-      setFilename("");
-      setSha256("");
-      onClose();
+      handleClose();
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -113,7 +126,7 @@ export function AddDownloadModal({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && handleClose()}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="text-sm font-semibold">Add New Download</DialogTitle>
@@ -211,7 +224,7 @@ export function AddDownloadModal({
           {error && <p className="text-xs text-destructive">{error}</p>}
 
           <DialogFooter className="pt-1">
-            <Button type="button" size="sm" variant="outline" onClick={onClose}>
+            <Button type="button" size="sm" variant="outline" onClick={handleClose}>
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={submitting}>
