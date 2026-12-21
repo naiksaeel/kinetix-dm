@@ -61,3 +61,14 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 - [TODO] Support batch/multi-link grabber dialog from browser selection
 
 **Acceptance Criteria:** Clicking a downloadable file in Chrome/Edge can hand off directly to KinetixDM with referrer/auth cookies intact.
+
+---
+
+## Phase 6 — Appearance, Customization & UX Polish
+- [TODO] Extend `AppSettings` and `src/styles/tokens.css` with configurable theme (`dark` / `light` / `system`), accent color, and row selection highlight tokens
+- [TODO] Add font size / UI scale and table row density (`compact` / `comfortable`) controls in `SettingsModal`
+- [TODO] Persist and apply appearance preferences immediately on startup without flashing defaults
+- [TODO] Add `Pause All` / `Resume All` toolbar actions and SHA-256 `Verifying` status indicator in `DownloadRow`
+- [TODO] Resolve remaining non-blocking UI polish items from `docs/OPEN_ISSUES.md` (semantic status tokens in `DownloadCompleteModal` / `SegmentInspector`, hide native number spinners, `formatError` reuse)
+
+**Acceptance Criteria:** All appearance controls update the workbench live, persist across restarts, maintain legible contrast across dark/light themes, and cover all dialogs including the Phase 5 batch link grabber.
