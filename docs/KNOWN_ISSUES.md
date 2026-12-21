@@ -137,3 +137,6 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 - `[DONE]` **Clipboard URL events overwrite in-progress `AddDownloadModal` input and linger after Cancel (`src/App.tsx`, `src/components/modals/AddDownloadModal.tsx`)**
   - Passed `initialUrl={showAddModal ? null : clipboardUrl}` from `App.tsx`, gated `AddDownloadModal`'s initialization effect on the `open: false -> true` transition via `wasOpenRef` so incoming clipboard URLs never overwrite an open form, and added `resetFormFields` / `handleClose` to clear `url`, `filename`, `sha256`, and `error` on Cancel, close, or submit.
+
+- `[DONE]` **Missing `cancel_rx` / `is_current_run` re-check after `verify_file_sha256` before `finalize_part_file` (`src-tauri/src/engine/mod.rs`)**
+  - Re-checked `if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id)` immediately after `verify_file_sha256` succeeds so cancelled or removed runs return `TransferOutcome::Cancelled` without renaming `.part`.

@@ -49,6 +49,14 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - When minimized to low-RAM tray mode (WebView2 destroyed), `clipboard://url-detected` emits to zero windows and is silently dropped; consider queuing it for the next open or offering an optional auto-open setting.
   - `platform::read_clipboard_text` runs on the Tokio worker thread instead of `spawn_blocking` and caps reads by `MAX_UTF16_UNITS` without checking `GlobalSize(handle)`.
   - Tray **Exit** calls `app.exit(0)` immediately without pausing/flushing active workers' latest `.part` progress to SQLite (up to 1.5 s since the last checkpoint).
+  - `recreate_main_window` silently discards `WebviewWindowBuilder::from_config`/`.build()` errors instead of logging them, and `toggle_main_window` hides/destroys a visible-but-unfocused window on first tray click instead of bringing it to front.
+
+- `[TODO]` **Add verification status feedback & expose `Pause All` / `Resume All` in UI (`src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`)**
+  - On multi-GB downloads with `sha256_expected`, the UI shows `100%` / `Downloading` at `0 B/s` while `verify_file_sha256` hashes `.part` on disk; consider showing a `Verifying` indicator.
+  - `pause_all_downloads` and `resume_all_downloads` are currently only wired to the tray menu; optionally expose them as IPC commands / toolbar actions.
+
+- `[TODO]` **Update stale atomic-progress comment & test name after work-stealing refactor (`src-tauri/src/engine/mod.rs`)**
+  - The ticker comment (`reading lock-free atomics`) and test name `transfer_progress_atomics_sync_to_task_accurately` predate the switch to mutex-coordinated `SegmentCoord` work-stealing.
 
 ---
 

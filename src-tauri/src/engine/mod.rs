@@ -1024,6 +1024,9 @@ async fn execute_transfer(
             }
             Err(ChecksumError::Failed(msg)) => return Err(msg),
         }
+        if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id) {
+            return Ok(TransferOutcome::Cancelled);
+        }
     }
     let finalized = finalize_part_file(&part_path, &final_path).await?;
     let final_name = finalized
