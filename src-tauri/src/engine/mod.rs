@@ -1,8 +1,7 @@
 pub mod limiter;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -21,6 +20,8 @@ use crate::models::{
 
 const PROGRESS_EVENT: &str = "download://progress";
 const MIN_MULTI_SEGMENT_BYTES: u64 = 256 * 1024;
+const MIN_STEAL_SPLIT_BYTES: u64 = 256 * 1024;
+const MAX_DYNAMIC_SEGMENTS: usize = 32;
 const WRITE_BUFFER_CAPACITY: usize = 128 * 1024;
 const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
 const DB_CHECKPOINT_TICKS: u32 = 10;
@@ -592,13 +593,27 @@ impl PositionalFile {
     }
 }
 
-struct SegmentAtomicState {
-    downloaded_bytes: AtomicU64,
-    completed: AtomicBool,
+struct SegmentCoord {
+    start_byte: u64,
+    end_byte: u64,
+    cursor: u64,
+    downloaded_bytes: u64,
+    completed: bool,
+}
+
+enum ChunkClaim {
+    Take { len: usize, reached_end: bool },
+    Done,
 }
 
 struct TransferProgress {
-    segments: Vec<SegmentAtomicState>,
+    segments: Mutex<Vec<SegmentCoord>>,
+}
+
+fn max_segments_for_task(initial_segments: usize) -> usize {
+    initial_segments
+        .saturating_mul(2)
+        .clamp(initial_segments.max(1), MAX_DYNAMIC_SEGMENTS)
 }
 
 impl TransferProgress {
@@ -606,36 +621,142 @@ impl TransferProgress {
         let segments = task
             .segments
             .iter()
-            .map(|seg| SegmentAtomicState {
-                downloaded_bytes: AtomicU64::new(seg.downloaded_bytes),
-                completed: AtomicBool::new(seg.status == DownloadStatus::Completed),
+            .map(|seg| SegmentCoord {
+                start_byte: seg.start_byte,
+                end_byte: seg.end_byte,
+                cursor: seg.start_byte + seg.downloaded_bytes,
+                downloaded_bytes: seg.downloaded_bytes,
+                completed: seg.status == DownloadStatus::Completed,
             })
             .collect();
-        Self { segments }
+        Self {
+            segments: Mutex::new(segments),
+        }
+    }
+
+    fn lock_segments(&self) -> MutexGuard<'_, Vec<SegmentCoord>> {
+        self.segments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn segment_end_byte(&self, seg_index: usize) -> Option<u64> {
+        let coords = self.lock_segments();
+        coords.get(seg_index).map(|seg| seg.end_byte)
+    }
+
+    fn sync_cursor(&self, seg_index: usize, offset: u64) {
+        let mut coords = self.lock_segments();
+        if let Some(seg) = coords.get_mut(seg_index) {
+            seg.cursor = offset;
+        }
+    }
+
+    fn claim_chunk(&self, seg_index: usize, incoming_len: usize) -> ChunkClaim {
+        let mut coords = self.lock_segments();
+        let Some(seg) = coords.get_mut(seg_index) else {
+            return ChunkClaim::Done;
+        };
+        if seg.cursor > seg.end_byte {
+            return ChunkClaim::Done;
+        }
+        let max_allowed = seg.end_byte - seg.cursor + 1;
+        let take_len = (incoming_len as u64).min(max_allowed);
+        seg.cursor += take_len;
+        let reached_end = seg.cursor > seg.end_byte;
+        ChunkClaim::Take {
+            len: take_len as usize,
+            reached_end,
+        }
+    }
+
+    /// Splits the trailing half of the largest remaining active segment when a fast
+    /// worker finishes early. Returns the newly claimed segment if eligible.
+    fn try_steal_segment(&self, max_segments: usize) -> Option<SegmentProgress> {
+        let mut coords = self.lock_segments();
+        if coords.len() >= max_segments {
+            return None;
+        }
+        let mut victim_idx: Option<usize> = None;
+        let mut largest_remaining: u64 = 0;
+
+        for (idx, seg) in coords.iter().enumerate() {
+            if seg.completed || seg.cursor > seg.end_byte {
+                continue;
+            }
+            let remaining = (seg.end_byte - seg.cursor) + 1;
+            if remaining >= MIN_STEAL_SPLIT_BYTES && remaining > largest_remaining {
+                largest_remaining = remaining;
+                victim_idx = Some(idx);
+            }
+        }
+
+        let idx = victim_idx?;
+        let new_index = coords.len();
+        let victim = &mut coords[idx];
+        let split_offset = victim.cursor + largest_remaining / 2;
+        if split_offset <= victim.cursor || split_offset > victim.end_byte {
+            return None;
+        }
+        let old_end = victim.end_byte;
+        victim.end_byte = split_offset - 1;
+
+        coords.push(SegmentCoord {
+            start_byte: split_offset,
+            end_byte: old_end,
+            cursor: split_offset,
+            downloaded_bytes: 0,
+            completed: false,
+        });
+
+        Some(SegmentProgress {
+            index: new_index,
+            start_byte: split_offset,
+            end_byte: old_end,
+            downloaded_bytes: 0,
+            status: DownloadStatus::Downloading,
+        })
     }
 
     fn add_written_bytes(&self, seg_index: usize, len: u64) {
-        if let Some(seg) = self.segments.get(seg_index) {
-            seg.downloaded_bytes.fetch_add(len, Ordering::Relaxed);
+        let mut coords = self.lock_segments();
+        if let Some(seg) = coords.get_mut(seg_index) {
+            seg.downloaded_bytes = seg.downloaded_bytes.saturating_add(len);
         }
     }
 
     fn mark_segment_completed(&self, seg_index: usize) {
-        if let Some(seg) = self.segments.get(seg_index) {
-            seg.completed.store(true, Ordering::Release);
+        let mut coords = self.lock_segments();
+        if let Some(seg) = coords.get_mut(seg_index) {
+            seg.completed = true;
         }
     }
 
     fn apply_to_task(&self, task: &mut DownloadTask) -> u64 {
+        let coords = self.lock_segments();
         let mut total_downloaded = 0u64;
-        for (idx, seg_atomic) in self.segments.iter().enumerate() {
-            let seg_bytes = seg_atomic.downloaded_bytes.load(Ordering::Relaxed);
-            total_downloaded += seg_bytes;
+        for (idx, coord) in coords.iter().enumerate() {
+            total_downloaded += coord.downloaded_bytes;
             if let Some(seg) = task.segments.get_mut(idx) {
-                seg.downloaded_bytes = seg_bytes;
-                if seg_atomic.completed.load(Ordering::Acquire) {
+                seg.start_byte = coord.start_byte;
+                seg.end_byte = coord.end_byte;
+                seg.downloaded_bytes = coord.downloaded_bytes;
+                if coord.completed {
                     seg.status = DownloadStatus::Completed;
                 }
+            } else {
+                let status = if coord.completed {
+                    DownloadStatus::Completed
+                } else {
+                    DownloadStatus::Downloading
+                };
+                task.segments.push(SegmentProgress {
+                    index: idx,
+                    start_byte: coord.start_byte,
+                    end_byte: coord.end_byte,
+                    downloaded_bytes: coord.downloaded_bytes,
+                    status,
+                });
             }
         }
         task.downloaded_bytes = total_downloaded;
@@ -787,6 +908,7 @@ async fn execute_transfer(
 
     let mut handles = Vec::with_capacity(task.segments.len());
     let expected_total = task.total_bytes;
+    let max_segments = max_segments_for_task(task.segments.len());
     let global_limiter = Arc::clone(&state.global_limiter);
     let task_limiter = task
         .speed_limit_bps
@@ -800,7 +922,7 @@ async fn execute_transfer(
         let url = task.url.clone();
         let progress_ref = Arc::clone(&progress);
         let file_ref = Arc::clone(&shared_file);
-        let seg_clone = seg.clone();
+        let mut current_seg = seg.clone();
         let if_range_clone = if_range.clone();
         let cancel = cancel_rx.clone();
         let abort = abort_rx.clone();
@@ -809,22 +931,35 @@ async fn execute_transfer(
         let task_limiter_ref = task_limiter.clone();
 
         handles.push(tokio::spawn(async move {
-            download_segment(
-                client,
-                url,
-                progress_ref,
-                file_ref,
-                seg_clone,
-                supports_ranges,
-                expected_total,
-                if_range_clone,
-                cancel,
-                abort,
-                queue_ref,
-                global_limiter_ref,
-                task_limiter_ref,
-            )
-            .await
+            loop {
+                download_segment(
+                    client.clone(),
+                    url.clone(),
+                    Arc::clone(&progress_ref),
+                    Arc::clone(&file_ref),
+                    current_seg,
+                    supports_ranges,
+                    expected_total,
+                    if_range_clone.clone(),
+                    cancel.clone(),
+                    abort.clone(),
+                    Arc::clone(&queue_ref),
+                    Arc::clone(&global_limiter_ref),
+                    task_limiter_ref.clone(),
+                )
+                .await?;
+
+                let can_steal = supports_ranges && !*cancel.borrow() && !*abort.borrow();
+                if !can_steal {
+                    return Ok(());
+                }
+                match progress_ref.try_steal_segment(max_segments) {
+                    Some(stolen) => {
+                        current_seg = stolen;
+                    }
+                    None => return Ok(()),
+                }
+            }
         }));
     }
 
@@ -1135,6 +1270,7 @@ async fn download_segment(
         };
 
         let offset_before = current_offset;
+        progress.sync_cursor(seg.index, current_offset);
         let result = attempt_segment_transfer(
             &client,
             &url,
@@ -1220,16 +1356,20 @@ async fn attempt_segment_transfer(
     write_buf.clear();
 
     let mut req = client.get(url);
-    if supports_ranges {
-        if *current_offset > seg.end_byte {
+    let request_end_byte = if supports_ranges {
+        let end_byte = progress.segment_end_byte(seg.index).unwrap_or(seg.end_byte);
+        if *current_offset > end_byte {
             progress.mark_segment_completed(seg.index);
             return Ok(());
         }
-        req = req.header(RANGE, format!("bytes={}-{}", *current_offset, seg.end_byte));
+        req = req.header(RANGE, format!("bytes={}-{}", *current_offset, end_byte));
         if let Some(validator) = if_range {
             req = req.header(IF_RANGE, validator);
         }
-    }
+        end_byte
+    } else {
+        seg.end_byte
+    };
 
     let send_fut = req.send();
     tokio::pin!(send_fut);
@@ -1285,7 +1425,7 @@ async fn attempt_segment_transfer(
             seg.index,
             content_range,
             *current_offset,
-            seg.end_byte,
+            request_end_byte,
             expected_total,
         )
         .map_err(|err| match err {
@@ -1347,13 +1487,13 @@ async fn attempt_segment_transfer(
                 *current_offset,
                 write_buf.len(),
                 bytes.len(),
-                seg.end_byte,
+                request_end_byte,
             );
         if exceeds_boundary {
             flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
             return Err(SegmentAttemptError::fatal(format!(
                 "Segment {} exceeded boundary (end byte {})",
-                seg.index, seg.end_byte
+                seg.index, request_end_byte
             )));
         }
 
@@ -1370,45 +1510,68 @@ async fn attempt_segment_transfer(
             return Ok(());
         }
 
+        let (write_slice, reached_end) = if supports_ranges {
+            match progress.claim_chunk(seg.index, bytes.len()) {
+                ChunkClaim::Done => {
+                    flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+                    progress.mark_segment_completed(seg.index);
+                    return Ok(());
+                }
+                ChunkClaim::Take { len, reached_end } => (bytes.slice(..len), reached_end),
+            }
+        } else {
+            (bytes, false)
+        };
+
         let buffer_would_overflow =
-            !write_buf.is_empty() && write_buf.len() + bytes.len() > WRITE_BUFFER_CAPACITY;
+            !write_buf.is_empty() && write_buf.len() + write_slice.len() > WRITE_BUFFER_CAPACITY;
         if buffer_would_overflow {
             flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
             last_flush = Instant::now();
         }
 
         let is_large_direct_chunk =
-            write_buf.is_empty() && bytes.len() >= WRITE_BUFFER_CAPACITY;
+            write_buf.is_empty() && write_slice.len() >= WRITE_BUFFER_CAPACITY;
         if is_large_direct_chunk {
-            let len = bytes.len() as u64;
-            write_chunk_at_offset(Arc::clone(file), bytes, *current_offset)
+            let len = write_slice.len() as u64;
+            write_chunk_at_offset(Arc::clone(file), write_slice, *current_offset)
                 .await
                 .map_err(SegmentAttemptError::fatal)?;
             *current_offset += len;
             progress.add_written_bytes(seg.index, len);
             last_flush = Instant::now();
+            if reached_end {
+                progress.mark_segment_completed(seg.index);
+                return Ok(());
+            }
             continue;
         }
 
-        write_buf.extend_from_slice(&bytes);
-        let should_flush_buffer = write_buf.len() >= WRITE_BUFFER_CAPACITY
+        write_buf.extend_from_slice(&write_slice);
+        let should_flush_buffer = reached_end
+            || write_buf.len() >= WRITE_BUFFER_CAPACITY
             || last_flush.elapsed() >= WRITE_FLUSH_INTERVAL;
         if should_flush_buffer {
             flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
             last_flush = Instant::now();
         }
+        if reached_end {
+            progress.mark_segment_completed(seg.index);
+            return Ok(());
+        }
     }
 
     flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
 
-    let ended_prematurely = supports_ranges && *current_offset <= seg.end_byte;
+    let current_end = progress.segment_end_byte(seg.index).unwrap_or(request_end_byte);
+    let ended_prematurely = supports_ranges && *current_offset <= current_end;
     if ended_prematurely {
         return Err(SegmentAttemptError {
             message: format!(
                 "Segment {} ended early at byte {} (expected through {})",
                 seg.index,
                 current_offset.saturating_sub(1),
-                seg.end_byte
+                current_end
             ),
             retryable: true,
             resource_changed: false,
@@ -1761,8 +1924,8 @@ mod tests {
         parse_content_disposition_filename, parse_content_range_header, parse_retry_after_seconds,
         percent_decode, remove_cancel_token_if_run, reset_task_progress, sanitize_filename,
         supports_ranged_resume, validate_segment_content_range, validate_segment_response_status,
-        write_vec_at_offset, ConnectionQueue, ContentRangeError, PositionalFile, ProbeResult,
-        RunOutcome, TransferOutcome, TransferProgress,
+        write_vec_at_offset, ChunkClaim, ConnectionQueue, ContentRangeError, PositionalFile,
+        ProbeResult, RunOutcome, TransferOutcome, TransferProgress, MIN_STEAL_SPLIT_BYTES,
     };
     use crate::models::{
         ActiveTaskControl, AppState, DownloadStatus, DownloadTask, FileCategory,
@@ -2296,5 +2459,106 @@ mod tests {
         assert!(exceeds_segment_boundary(100, 0, 101, 199));
         assert!(!exceeds_segment_boundary(100, 50, 50, 199));
         assert!(exceeds_segment_boundary(100, 50, 51, 199));
+    }
+
+    #[test]
+    fn work_stealing_splits_largest_segment_and_clips_victim_chunks() {
+        let total = 2 * MIN_STEAL_SPLIT_BYTES * 2; // 1 MiB
+        let mut task = DownloadTask {
+            id: "dl-steal".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: Some(total),
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 2,
+            requested_connections: Some(2),
+            speed_limit_bps: None,
+            segments: build_segments(Some(total), 2, true),
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        let progress = TransferProgress::from_task(&task);
+        // Mark segment 0 complete so segment 1 is stolen.
+        let seg0_len = task.segments[0].end_byte - task.segments[0].start_byte + 1;
+        progress.add_written_bytes(0, seg0_len);
+        progress.mark_segment_completed(0);
+
+        // Advance victim cursor slightly into segment 1.
+        let seg1_start = task.segments[1].start_byte;
+        let seg1_orig_end = task.segments[1].end_byte;
+        assert!(matches!(
+            progress.claim_chunk(1, 64 * 1024),
+            ChunkClaim::Take { len: 65_536, reached_end: false }
+        ));
+        progress.add_written_bytes(1, 64 * 1024);
+
+        // Thief steals trailing half of segment 1.
+        let stolen = progress.try_steal_segment(4).expect("should steal segment");
+        assert_eq!(stolen.index, 2);
+        assert_eq!(stolen.end_byte, seg1_orig_end);
+        let victim_new_end = progress.segment_end_byte(1).unwrap();
+        assert_eq!(victim_new_end + 1, stolen.start_byte);
+
+        // Victim chunk crossing the shrunk boundary must be clipped cleanly.
+        let remaining_victim = (victim_new_end - (seg1_start + 64 * 1024) + 1) as usize;
+        match progress.claim_chunk(1, remaining_victim + 4096) {
+            ChunkClaim::Take { len, reached_end } => {
+                assert_eq!(len, remaining_victim);
+                assert!(reached_end);
+            }
+            ChunkClaim::Done => panic!("expected clipped chunk"),
+        }
+        assert!(matches!(progress.claim_chunk(1, 1024), ChunkClaim::Done));
+        progress.add_written_bytes(1, remaining_victim as u64);
+        progress.mark_segment_completed(1);
+
+        // Respect max_segments cap.
+        assert!(progress.try_steal_segment(3).is_none());
+
+        progress.apply_to_task(&mut task);
+        assert_eq!(task.segments.len(), 3);
+        let mut sorted = task.segments.clone();
+        sorted.sort_by_key(|s| s.start_byte);
+        assert_eq!(sorted[0].start_byte, 0);
+        assert_eq!(sorted[0].end_byte + 1, sorted[1].start_byte);
+        assert_eq!(sorted[1].end_byte + 1, sorted[2].start_byte);
+        assert_eq!(sorted[2].end_byte, total - 1);
+    }
+
+    #[test]
+    fn work_stealing_skips_segments_smaller_than_threshold() {
+        let total = MIN_STEAL_SPLIT_BYTES;
+        let task = DownloadTask {
+            id: "dl-small".to_string(),
+            url: "https://example.com/small.bin".to_string(),
+            filename: "small.bin".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: Some(total),
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 2,
+            requested_connections: Some(2),
+            speed_limit_bps: None,
+            segments: build_segments(Some(total), 2, true),
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+        let progress = TransferProgress::from_task(&task);
+        assert!(progress.try_steal_segment(8).is_none());
     }
 }

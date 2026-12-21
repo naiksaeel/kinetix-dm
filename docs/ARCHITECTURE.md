@@ -26,7 +26,7 @@
 
 1. **Zero JS Byte Streaming:** File bytes never cross IPC. Only compact progress snapshots (`u64` offsets, `f64` speed) cross to WebView2.
 2. **Bounded IPC Frequency:** Aggregate segment stats in memory and emit UI updates on state transitions and at ~150 ms intervals.
-3. **Buffered Positional Writes & Atomics:** Workers buffer chunks in reusable 128 KiB buffers and write concurrently at exact byte offsets via `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix), updating lock-free `AtomicU64`/`AtomicBool` progress counters read by the 150 ms ticker.
+3. **Buffered Positional Writes & Coordinated Work-Stealing:** Workers buffer chunks in reusable 128 KiB buffers and write concurrently at exact byte offsets via `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix), coordinating segment bounds/cursors/progress in `TransferProgress` so fast workers can split trailing bytes of slow segments without overlap or gaps (synced by the 150 ms ticker and persisted in SQLite).
 4. **Safe Offset Writes:** Each segment writes to its assigned byte range `[start, end]` in a `.part` file, renaming atomically to a unique final filename only after all segments complete.
 5. **ETag / `If-Range` Safety:** Probes capture `ETag` and `Last-Modified`; ranged resume verifies `.part` existence/length (`is_part_file_valid_for_resume`), re-probes validators, and sends `If-Range` on segment `Range` requests—restarting cleanly from byte `0` if the remote resource changed.
 6. **Tray Idle Memory (Target):** Allow closing/destroying the main WebView window to the system tray while Rust workers and IPC/Native Messaging stay alive (planned Phase 4).
@@ -46,7 +46,7 @@ src-tauri/src/
 │   ├── mod.rs
 │   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
-│   ├── mod.rs           # probe_url, build_segments, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+│   ├── mod.rs           # probe_url, build_segments, work-stealing TransferProgress, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
 │   └── limiter.rs       # Global & per-download debt-based async token-bucket rate limiter
 ├── queue/
 │   ├── mod.rs

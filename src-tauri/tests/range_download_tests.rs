@@ -29,6 +29,7 @@ struct MockServerState {
     content_disposition: Option<String>,
     chunk_size: usize,
     chunk_delay: Option<Duration>,
+    slow_range_delay: Option<(usize, usize, Duration)>,
     rate_limit_429_remaining: AtomicUsize,
     requests: std::sync::Mutex<Vec<LoggedRequest>>,
 }
@@ -43,6 +44,7 @@ impl MockServerState {
             content_disposition: None,
             chunk_size: 32 * 1024,
             chunk_delay: None,
+            slow_range_delay: None,
             rate_limit_429_remaining: AtomicUsize::new(0),
             requests: std::sync::Mutex::new(Vec::new()),
         }
@@ -116,6 +118,7 @@ async fn handle_connection(
         content_disposition,
         chunk_size,
         chunk_delay,
+        slow_range_delay,
         send_429,
     ) = {
         let guard = server_state.read().await;
@@ -143,6 +146,7 @@ async fn handle_connection(
             guard.content_disposition.clone(),
             guard.chunk_size.max(1024),
             guard.chunk_delay,
+            guard.slow_range_delay,
             hit_429,
         )
     };
@@ -200,12 +204,17 @@ async fn handle_connection(
                 if start < total && start <= end {
                     let clamped_end = end.min(total - 1);
                     let slice = &payload[start..=clamped_end];
+                    let effective_delay = slow_range_delay
+                        .and_then(|(slow_start, slow_end, d)| {
+                            (start >= slow_start && start < slow_end).then_some(d)
+                        })
+                        .or(chunk_delay);
                     let header = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
                         slice.len()
                     );
                     stream.write_all(header.as_bytes()).await?;
-                    write_chunked(&mut stream, slice, chunk_size, chunk_delay).await?;
+                    write_chunked(&mut stream, slice, chunk_size, effective_delay).await?;
                     return Ok(());
                 }
             }
@@ -1026,6 +1035,69 @@ async fn rate_limiter_enforces_global_and_per_download_caps_and_persists_limit()
     let persisted = db.load_tasks_and_recover().unwrap();
     let saved = persisted.iter().find(|t| t.id == per_dl_task.id).unwrap();
     assert_eq!(saved.speed_limit_bps, Some(256 * 1024));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_stealing_splits_slow_segment_and_reconstructs_exact_payload() {
+    let payload: Vec<u8> = build_pattern_bytes(1024 * 1024, 17);
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    // Only throttle requests starting inside the beginning of segment 1 [512 KiB, 700 KiB).
+    // Segment 0 finishes immediately and steals the fast tail of segment 1.
+    mock.slow_range_delay = Some((512 * 1024, 700 * 1024, Duration::from_millis(25)));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("work_stealing");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/steal.bin"),
+            filename: Some("steal.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert!(
+        completed.segments.len() >= 3,
+        "expected work-stealing to split slow segment, got {} segments",
+        completed.segments.len()
+    );
+
+    // Segments must remain disjoint and cover [0, payload.len() - 1] with zero gaps.
+    let mut sorted = completed.segments.clone();
+    sorted.sort_by_key(|s| s.start_byte);
+    assert_eq!(sorted[0].start_byte, 0);
+    for pair in sorted.windows(2) {
+        assert_eq!(pair[0].end_byte + 1, pair[1].start_byte);
+    }
+    assert_eq!(sorted.last().unwrap().end_byte as usize, payload.len() - 1);
+
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("steal.bin")).await.unwrap(),
+        payload
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
