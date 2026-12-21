@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::queue::QueueScheduler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +133,7 @@ pub struct AppState {
     pub tasks: RwLock<Vec<DownloadTask>>,
     pub settings: RwLock<AppSettings>,
     pub cancel_tokens: RwLock<HashMap<String, ActiveTaskControl>>,
+    pub queue: QueueScheduler,
     pub client: reqwest::Client,
     pub db: Arc<Database>,
     next_id: AtomicU64,
@@ -157,6 +159,7 @@ impl AppState {
             tasks: RwLock::new(Vec::new()),
             settings: RwLock::new(AppSettings::default()),
             cancel_tokens: RwLock::new(HashMap::new()),
+            queue: QueueScheduler::new(),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(1),
@@ -173,6 +176,7 @@ impl AppState {
             tasks: RwLock::new(recovered_tasks),
             settings: RwLock::new(loaded_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
+            queue: QueueScheduler::new(),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(initial_seq),

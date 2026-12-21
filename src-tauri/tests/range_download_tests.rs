@@ -838,3 +838,97 @@ async fn rapid_pause_then_resume_does_not_overwrite_with_stale_paused_status() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_enforces_max_concurrent_and_promotes_pending_automatically() {
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 23 + 11) % 251) as u8).collect();
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    mock.chunk_delay = Some(Duration::from_millis(60));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("queue_max_concurrent");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+    {
+        let mut settings = state.settings.write().await;
+        settings.max_concurrent_downloads = 1;
+    }
+
+    let make_req = |name: &str| AddDownloadRequest {
+        url: format!("http://{addr}/{name}"),
+        filename: Some(name.to_string()),
+        save_dir: Some(temp_dir.to_string_lossy().to_string()),
+        connections: Some(1),
+        speed_limit_bps: None,
+        sha256_expected: None,
+    };
+
+    let q1 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q1.bin"))
+        .await
+        .unwrap();
+    let q2 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q2.bin"))
+        .await
+        .unwrap();
+    let q3 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q3.bin"))
+        .await
+        .unwrap();
+
+    let _ = wait_for_task(&state, &q1.id, Duration::from_secs(5), |t| {
+        t.status == DownloadStatus::Downloading
+    })
+    .await;
+
+    assert_eq!(state.queue.active_count(), 1);
+    assert_eq!(state.queue.pending_count(), 2);
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Queued);
+        assert_eq!(tasks.iter().find(|t| t.id == q3.id).unwrap().status, DownloadStatus::Queued);
+    }
+
+    // Pausing a queued (non-active) download removes it from the queue immediately.
+    pause_download_by_id(&state, &q2.id).await.unwrap();
+    assert_eq!(state.queue.pending_count(), 1);
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Paused);
+    }
+
+    // Remove chunk delay so q1 completes and q3 auto-promotes to completion.
+    server_state.write().await.chunk_delay = None;
+
+    let q1_done = wait_for_task(&state, &q1.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let q3_done = wait_for_task(&state, &q3.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+
+    assert_eq!(q1_done.status, DownloadStatus::Completed, "err={:?}", q1_done.error_message);
+    assert_eq!(q3_done.status, DownloadStatus::Completed, "err={:?}", q3_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("q1.bin")).await.unwrap(), payload);
+    assert_eq!(tokio::fs::read(temp_dir.join("q3.bin")).await.unwrap(), payload);
+
+    // Paused q2 must not have auto-started when slots freed up.
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Paused);
+    }
+    assert_eq!(state.queue.active_count(), 0);
+    assert_eq!(state.queue.pending_count(), 0);
+
+    // Resuming q2 now completes cleanly as well.
+    assert!(resume_download_by_id(None, Arc::clone(&state), q2.id.clone()).await.unwrap());
+    let q2_done = wait_for_task(&state, &q2.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(q2_done.status, DownloadStatus::Completed, "err={:?}", q2_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("q2.bin")).await.unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

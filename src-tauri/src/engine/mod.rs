@@ -218,7 +218,7 @@ async fn remove_cancel_token_if_run(state: &AppState, id: &str, run_id: u64) {
     }
 }
 
-pub async fn spawn_download_task(
+pub async fn enqueue_download_task(
     app: Option<AppHandle>,
     state: Arc<AppState>,
     id: String,
@@ -227,13 +227,51 @@ pub async fn spawn_download_task(
     if !state.is_current_run(&id, run_id) {
         return;
     }
+    state.queue.enqueue(id, run_id);
+    promote_queued_downloads(app, state).await;
+}
+
+pub fn promote_queued_downloads(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let max_concurrent = state.settings.read().await.max_concurrent_downloads.max(1);
+        while let Some(entry) = state.queue.pop_next_if_capacity(max_concurrent) {
+            if !state.is_current_run(&entry.id, entry.run_id) {
+                state.queue.release(&entry.id, entry.run_id);
+                continue;
+            }
+            let started = spawn_download_task(
+                app.clone(),
+                Arc::clone(&state),
+                entry.id.clone(),
+                entry.run_id,
+            )
+            .await;
+            if !started {
+                state.queue.release(&entry.id, entry.run_id);
+            }
+        }
+    })
+}
+
+pub async fn spawn_download_task(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+    id: String,
+    run_id: u64,
+) -> bool {
+    if !state.is_current_run(&id, run_id) {
+        return false;
+    }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
     let finalized_filename = Arc::new(std::sync::Mutex::new(None));
     {
         let mut tokens = state.cancel_tokens.write().await;
         if !state.is_current_run(&id, run_id) {
-            return;
+            return false;
         }
         tokens.insert(
             id.clone(),
@@ -247,9 +285,22 @@ pub async fn spawn_download_task(
     }
 
     tauri::async_runtime::spawn(async move {
-        let _done_guard = TaskDoneGuard(done_tx);
-        run_download_with_control(app, state, id, run_id, cancel_rx, finalized_filename).await;
+        let done_guard = TaskDoneGuard(done_tx);
+        run_download_with_control(
+            app.clone(),
+            Arc::clone(&state),
+            id.clone(),
+            run_id,
+            cancel_rx,
+            finalized_filename,
+        )
+        .await;
+        remove_cancel_token_if_run(&state, &id, run_id).await;
+        state.queue.release(&id, run_id);
+        drop(done_guard);
+        promote_queued_downloads(app, state).await;
     });
+    true
 }
 
 enum TransferOutcome {
@@ -347,8 +398,6 @@ async fn run_download_with_control(
         let resume_meta = {
             let tasks = state.tasks.read().await;
             let Some(task) = tasks.iter().find(|t| t.id == id) else {
-                drop(tasks);
-                remove_cancel_token_if_run(&state, &id, run_id).await;
                 return;
             };
             let has_progress = task.downloaded_bytes > 0
@@ -393,13 +442,9 @@ async fn run_download_with_control(
         let task_snapshot = {
             let mut tasks = state.tasks.write().await;
             if !state.is_current_run(&id, run_id) {
-                drop(tasks);
-                remove_cancel_token_if_run(&state, &id, run_id).await;
                 return;
             }
             let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
-                drop(tasks);
-                remove_cancel_token_if_run(&state, &id, run_id).await;
                 return;
             };
 
@@ -423,7 +468,6 @@ async fn run_download_with_control(
 
         let _ = state.db.update_task_if_exists_async(task_snapshot.clone()).await;
         if !state.is_current_run(&id, run_id) {
-            remove_cancel_token_if_run(&state, &id, run_id).await;
             return;
         }
         emit_task(app.as_ref(), &task_snapshot);
@@ -490,8 +534,6 @@ async fn run_download_with_control(
             emit_task(app.as_ref(), &task);
         }
     }
-
-    remove_cancel_token_if_run(&state, &id, run_id).await;
 }
 
 struct PositionalFile {
@@ -1673,7 +1715,7 @@ fn exceeds_segment_boundary(
     (incoming_len as u64) > remaining
 }
 
-fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
+pub(crate) fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
     if let Some(app_handle) = app {
         let _ = app_handle.emit(PROGRESS_EVENT, task);
     }

@@ -15,7 +15,7 @@
 |  - engine/   : HTTP probe, Range splitter, worker pool, retry |
 |  - models/   : AppState & Serde DTOs shared with TypeScript   |
 |  - db/       : SQLite (WAL) persistence & startup recovery              |
-|  - queue/    : (Planned) Concurrency scheduler & rate limiter |
+|  - queue/    : Concurrency scheduler (FIFO pending queue)       |
 |  - tray/     : (Planned) System tray & clipboard monitor      |
 +-------------------------------+-------------------------------+
                                 |
@@ -47,6 +47,9 @@ src-tauri/src/
 │   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
 │   └── mod.rs           # probe_url, build_segments, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+├── queue/
+│   ├── mod.rs
+│   └── scheduler.rs     # QueueScheduler enforcing max_concurrent_downloads with FIFO promotion
 └── models/
     └── mod.rs           # AppState & Serde DTOs shared with TypeScript
 ```
@@ -59,8 +62,6 @@ src-tauri/src/
 │   ├── downloader.rs    # Multi-segment coordinator & work-stealing
 │   ├── segment.rs       # Segment worker loop & retry backoff
 │   └── limiter.rs       # Global & per-task async token bucket
-├── queue/
-│   └── scheduler.rs     # Max active downloads & FIFO/priority queue
 └── tray/
     └── mod.rs           # Windows system tray & clipboard monitor
 ```

@@ -5,8 +5,8 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 use crate::engine::{
-    build_segments, part_file_path, probe_url, sanitize_filename, spawn_download_task,
-    split_filename_stem_ext,
+    build_segments, emit_task, enqueue_download_task, part_file_path, probe_url,
+    sanitize_filename, split_filename_stem_ext,
 };
 use crate::models::{AddDownloadRequest, AppState, DownloadStatus, DownloadTask, FileCategory};
 
@@ -135,7 +135,7 @@ pub async fn create_and_enqueue_download(
     };
 
     state.db.upsert_task_async(task.clone()).await?;
-    spawn_download_task(app, state, id, run_id).await;
+    enqueue_download_task(app, state, id, run_id).await;
     Ok(task)
 }
 
@@ -148,20 +148,74 @@ pub async fn add_download(
     create_and_enqueue_download(Some(app), Arc::clone(state.inner()), request).await
 }
 
-pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
-    let tokens = state.cancel_tokens.read().await;
-    if let Some(control) = tokens.get(id) {
-        let _ = control.cancel_tx.send(true);
+pub async fn pause_download_with_app(
+    app: Option<AppHandle>,
+    state: &Arc<AppState>,
+    id: &str,
+) -> Result<(), String> {
+    let had_active_token = {
+        let tokens = state.cancel_tokens.read().await;
+        if let Some(control) = tokens.get(id) {
+            let _ = control.cancel_tx.send(true);
+            true
+        } else {
+            false
+        }
+    };
+
+    if had_active_token {
+        return Ok(());
     }
+
+    let paused_snapshot = {
+        let mut tasks = state.tasks.write().await;
+        if let Some(task) = tasks
+            .iter_mut()
+            .find(|t| t.id == id && t.status == DownloadStatus::Queued)
+        {
+            state.queue.remove_pending(id);
+            state.clear_run_id(id);
+            task.status = DownloadStatus::Paused;
+            task.speed_bps = 0.0;
+            task.eta_seconds = None;
+            for seg in &mut task.segments {
+                if seg.status != DownloadStatus::Completed {
+                    seg.status = DownloadStatus::Paused;
+                }
+            }
+            Some(task.clone())
+        } else {
+            None
+        }
+    };
+
+    // Guard against a concurrent promotion that inserted a token right before clear_run_id.
+    {
+        let tokens = state.cancel_tokens.read().await;
+        if let Some(control) = tokens.get(id) {
+            let _ = control.cancel_tx.send(true);
+        }
+    }
+
+    if let Some(task) = paused_snapshot {
+        let _ = state.db.update_task_if_exists_async(task.clone()).await;
+        emit_task(app.as_ref(), &task);
+    }
+
     Ok(())
+}
+
+pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    pause_download_with_app(None, state, id).await
 }
 
 #[tauri::command]
 pub async fn pause_download(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    pause_download_by_id(state.inner(), &id).await
+    pause_download_with_app(Some(app), state.inner(), &id).await
 }
 
 fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> Option<DownloadTask> {
@@ -200,7 +254,7 @@ pub async fn resume_download_by_id(
             return Ok(false);
         }
         let _ = state.db.update_task_if_exists_async(task).await;
-        spawn_download_task(app, state, id, run_id).await;
+        enqueue_download_task(app, state, id, run_id).await;
         return Ok(true);
     }
     Ok(false)
@@ -257,6 +311,7 @@ pub async fn remove_download_by_id(
     };
 
     state.clear_run_id(id);
+    state.queue.remove_pending(id);
 
     let removed = {
         let mut tasks = state.tasks.write().await;

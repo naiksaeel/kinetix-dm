@@ -2,6 +2,7 @@ pub mod commands;
 pub mod db;
 pub mod engine;
 pub mod models;
+pub mod queue;
 
 use std::sync::Arc;
 

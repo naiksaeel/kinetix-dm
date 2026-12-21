@@ -44,7 +44,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 ---
 
 ## Phase 4 — Queue, Speed Limiter & Desktop Integration
-- [TODO] Concurrent download queue manager (configurable max active downloads)
+- [DONE] Concurrent download queue manager (configurable max active downloads)
 - [TODO] Token-bucket rate limiter (global bandwidth cap + per-download cap)
 - [TODO] Dynamic segment work-stealing (split remaining bytes of slow segments when fast ones finish)
 - [TODO] Windows system tray icon (`Hide/Show`, `Pause All`, `Resume All`, `Exit`) with low-RAM background mode
