@@ -14,21 +14,21 @@
 |  - commands/ : IPC entrypoints & input sanitization           |
 |  - engine/   : HTTP probe, Range splitter, worker pool, retry |
 |  - models/   : AppState & Serde DTOs shared with TypeScript   |
+|  - db/       : SQLite (WAL) persistence & startup recovery              |
 |  - queue/    : (Planned) Concurrency scheduler & rate limiter |
-|  - db/       : (Planned) SQLite (WAL) persistence             |
 |  - tray/     : (Planned) System tray & clipboard monitor      |
 +-------------------------------+-------------------------------+
                                 |
-                    [Disk (.part -> final)] + [SQLite DB (Planned)]
+                    [Disk (.part -> final)] + [SQLite DB (WAL)]
 ```
 
 ## 2. Performance Targets & Invariants
 
 1. **Zero JS Byte Streaming:** File bytes never cross IPC. Only compact progress snapshots (`u64` offsets, `f64` speed) cross to WebView2.
 2. **Bounded IPC Frequency:** Aggregate segment stats in memory and emit UI updates on state transitions and at ~150 ms intervals.
-3. **Buffer Pooling (Target):** Move from per-chunk `reqwest::bytes_stream()` allocations and `Mutex<File>`/`tasks.write()` lock contention to pooled read buffers, `AtomicU64` counters, and positional writes.
+3. **Buffered Positional Writes & Atomics:** Workers buffer chunks in reusable 128 KiB buffers and write concurrently at exact byte offsets via `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix), updating lock-free `AtomicU64`/`AtomicBool` progress counters read by the 150 ms ticker.
 4. **Safe Offset Writes:** Each segment writes to its assigned byte range `[start, end]` in a `.part` file, renaming atomically to a unique final filename only after all segments complete.
-5. **ETag / `If-Range` Safety (Target):** Currently `.part` existence/length is verified on ranged resume (`is_part_file_valid_for_resume`). Full `ETag` / `Last-Modified` / `If-Range` validation across restarts is planned for Phase 3 SQLite persistence.
+5. **ETag / `If-Range` Safety:** Probes capture `ETag` and `Last-Modified`; ranged resume verifies `.part` existence/length (`is_part_file_valid_for_resume`), re-probes validators, and sends `If-Range` on segment `Range` requests—restarting cleanly from byte `0` if the remote resource changed.
 6. **Tray Idle Memory (Target):** Allow closing/destroying the main WebView window to the system tray while Rust workers and IPC/Native Messaging stay alive (planned Phase 4).
 
 ## 3. Rust Module Layout (`src-tauri/src/`)
@@ -37,35 +37,35 @@
 ```text
 src-tauri/src/
 ├── main.rs              # Windows subsystem entrypoint
-├── lib.rs               # Tauri builder, dialog/opener plugins, managed AppState, IPC handler
+├── lib.rs               # Tauri builder, dialog/opener plugins, SQLite AppState setup, IPC handler
 ├── commands/
 │   ├── mod.rs
 │   ├── downloads.rs     # list, add, pause, resume, remove, open_download_folder, open_downloaded_file
 │   └── settings.rs      # get_settings, update_settings (+ sanitize_settings)
+├── db/
+│   ├── mod.rs
+│   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
-│   └── mod.rs           # probe_url, build_segments, ConnectionQueue, segment workers, 150ms ticker
+│   └── mod.rs           # probe_url, build_segments, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
 └── models/
     └── mod.rs           # AppState & Serde DTOs shared with TypeScript
 ```
 
-### Planned Phase 3–4 Expansion
+### Planned Phase 4 Expansion
 ```text
 src-tauri/src/
 ├── engine/
-│   ├── probe.rs         # HEAD / Range=0-0 metadata, ETag/Last-Modified, filename detection
-│   ├── downloader.rs    # Multi-segment coordinator & single-stream fallback
-│   ├── segment.rs       # Segment worker loop, retry backoff & work-stealing
+│   ├── probe.rs         # Split probe helpers (optional refactor)
+│   ├── downloader.rs    # Multi-segment coordinator & work-stealing
+│   ├── segment.rs       # Segment worker loop & retry backoff
 │   └── limiter.rs       # Global & per-task async token bucket
 ├── queue/
 │   └── scheduler.rs     # Max active downloads & FIFO/priority queue
-├── db/
-│   ├── mod.rs
-│   └── sqlite.rs        # Tasks & segments tables (WAL mode)
 └── tray/
     └── mod.rs           # Windows system tray & clipboard monitor
 ```
 
-## 4. SQLite Data Model (Planned)
+## 4. SQLite Data Model (`kinetixdm.db`)
 
 - `downloads`: `id`, `url`, `final_url`, `filename`, `save_dir`, `category`, `total_bytes`, `downloaded_bytes`, `status`, `supports_ranges`, `etag`, `last_modified`, `connections`, `speed_limit_bps`, `sha256_expected`, `error_message`, `created_at`, `completed_at`.
 - `segments`: `id`, `download_id`, `segment_index`, `start_byte`, `end_byte`, `current_byte`, `status`.

@@ -68,10 +68,9 @@ pub async fn list_downloads(state: State<'_, Arc<AppState>>) -> Result<Vec<Downl
     Ok(tasks.clone())
 }
 
-#[tauri::command]
-pub async fn add_download(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+pub async fn create_and_enqueue_download(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
     request: AddDownloadRequest,
 ) -> Result<DownloadTask, String> {
     let parsed = Url::parse(request.url.trim()).map_err(|_| "Invalid download URL".to_string())?;
@@ -107,7 +106,7 @@ pub async fn add_download(
         .map(|d| d.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string());
 
-    let task = {
+    let (task, run_id) = {
         let mut tasks = state.tasks.write().await;
         let filename = allocate_unique_filename(&save_dir, &base_filename, &tasks);
         let task = DownloadTask {
@@ -123,16 +122,38 @@ pub async fn add_download(
             status: DownloadStatus::Queued,
             supports_ranges: probe.supports_ranges,
             connections,
+            requested_connections: Some(requested_conns),
             segments,
+            etag: probe.etag,
+            last_modified: probe.last_modified,
             error_message: None,
             created_at,
         };
         tasks.insert(0, task.clone());
-        task
+        let run_id = state.claim_run_id(&id);
+        (task, run_id)
     };
 
-    spawn_download_task(app, Arc::clone(state.inner()), id);
+    state.db.upsert_task_async(task.clone()).await?;
+    spawn_download_task(app, state, id, run_id).await;
     Ok(task)
+}
+
+#[tauri::command]
+pub async fn add_download(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    request: AddDownloadRequest,
+) -> Result<DownloadTask, String> {
+    create_and_enqueue_download(Some(app), Arc::clone(state.inner()), request).await
+}
+
+pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    let tokens = state.cancel_tokens.read().await;
+    if let Some(control) = tokens.get(id) {
+        let _ = control.cancel_tx.send(true);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -140,23 +161,49 @@ pub async fn pause_download(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let tokens = state.cancel_tokens.read().await;
-    if let Some(tx) = tokens.get(&id) {
-        let _ = tx.send(true);
-    }
-    Ok(())
+    pause_download_by_id(state.inner(), &id).await
 }
 
-fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> bool {
-    let Some(task) = tasks
+fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> Option<DownloadTask> {
+    let task = tasks
         .iter_mut()
-        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
-    else {
-        return false;
-    };
+        .find(|t| t.id == id && matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))?;
     task.status = DownloadStatus::Queued;
     task.error_message = None;
-    true
+    Some(task.clone())
+}
+
+pub async fn resume_download_by_id(
+    app: Option<AppHandle>,
+    state: Arc<AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let resume_plan = {
+        let mut tasks = state.tasks.write().await;
+        try_mark_task_for_resume(&mut tasks, &id).map(|task| {
+            let run_id = state.claim_run_id(&id);
+            (task, run_id)
+        })
+    };
+    if let Some((task, run_id)) = resume_plan {
+        let prior_done_rx = {
+            let tokens = state.cancel_tokens.read().await;
+            tokens
+                .get(&id)
+                .filter(|control| control.run_id != run_id)
+                .map(|control| control.done_rx.clone())
+        };
+        if let Some(mut done_rx) = prior_done_rx {
+            wait_for_task_shutdown(&mut done_rx).await;
+        }
+        if !state.is_current_run(&id, run_id) {
+            return Ok(false);
+        }
+        let _ = state.db.update_task_if_exists_async(task).await;
+        spawn_download_task(app, state, id, run_id).await;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -165,13 +212,77 @@ pub async fn resume_download(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let can_resume = {
-        let mut tasks = state.tasks.write().await;
-        try_mark_task_for_resume(&mut tasks, &id)
-    };
-    if can_resume {
-        spawn_download_task(app, Arc::clone(state.inner()), id);
+    let _ = resume_download_by_id(Some(app), Arc::clone(state.inner()), id).await?;
+    Ok(())
+}
+
+async fn wait_for_task_shutdown(done_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !*done_rx.borrow_and_update() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, done_rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
     }
+}
+
+fn files_to_delete_on_remove(task: &DownloadTask, finalized_filename: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = vec![part_file_path(&task.save_dir, &task.filename)];
+    if let Some(name) = finalized_filename.map(str::trim).filter(|s| !s.is_empty()) {
+        paths.push(PathBuf::from(&task.save_dir).join(name));
+    } else if task.status == DownloadStatus::Completed {
+        paths.push(PathBuf::from(&task.save_dir).join(&task.filename));
+    }
+    paths
+}
+
+pub async fn remove_download_by_id(
+    state: &Arc<AppState>,
+    id: &str,
+    delete_file: bool,
+) -> Result<(), String> {
+    let active_control = {
+        let tokens = state.cancel_tokens.read().await;
+        tokens.get(id).map(|control| {
+            let _ = control.cancel_tx.send(true);
+            (
+                control.done_rx.clone(),
+                Arc::clone(&control.finalized_filename),
+            )
+        })
+    };
+
+    state.clear_run_id(id);
+
+    let removed = {
+        let mut tasks = state.tasks.write().await;
+        let idx = tasks.iter().position(|t| t.id == id);
+        idx.map(|i| tasks.remove(i))
+    };
+
+    state.db.delete_task_async(id.to_string()).await?;
+
+    let mut finalized_name = None;
+    if let Some((mut rx, finalized_slot)) = active_control {
+        wait_for_task_shutdown(&mut rx).await;
+        finalized_name = finalized_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+    }
+
+    if delete_file {
+        if let Some(task) = removed {
+            for path in files_to_delete_on_remove(&task, finalized_name.as_deref()) {
+                remove_file_with_retry(&path).await;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -181,29 +292,7 @@ pub async fn remove_download(
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
-    {
-        let tokens = state.cancel_tokens.read().await;
-        if let Some(tx) = tokens.get(&id) {
-            let _ = tx.send(true);
-        }
-    }
-
-    let removed = {
-        let mut tasks = state.tasks.write().await;
-        let idx = tasks.iter().position(|t| t.id == id);
-        idx.map(|i| tasks.remove(i))
-    };
-
-    if delete_file {
-        if let Some(task) = removed {
-            let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
-            let part_path = part_file_path(&task.save_dir, &task.filename);
-            remove_file_with_retry(&part_path).await;
-            remove_file_with_retry(&final_path).await;
-        }
-    }
-
-    Ok(())
+    remove_download_by_id(state.inner(), &id, delete_file).await
 }
 
 async fn remove_file_with_retry(path: &Path) {
@@ -265,8 +354,12 @@ pub async fn open_downloaded_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{allocate_unique_filename, resolve_download_filename, try_mark_task_for_resume};
+    use super::{
+        allocate_unique_filename, files_to_delete_on_remove, resolve_download_filename,
+        try_mark_task_for_resume,
+    };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
+    use std::path::PathBuf;
 
     #[test]
     fn resolve_filename_prefers_requested_then_probed_then_decoded_url() {
@@ -307,7 +400,10 @@ mod tests {
             status: DownloadStatus::Downloading,
             supports_ranges: true,
             connections: 8,
+            requested_connections: Some(8),
             segments: vec![],
+            etag: None,
+            last_modified: None,
             error_message: None,
             created_at: "0".to_string(),
         }];
@@ -333,14 +429,66 @@ mod tests {
             status: DownloadStatus::Paused,
             supports_ranges: true,
             connections: 8,
+            requested_connections: Some(8),
             segments: vec![],
+            etag: None,
+            last_modified: None,
             error_message: Some("previous error".to_string()),
             created_at: "0".to_string(),
         }];
 
-        assert!(try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1").is_some());
         assert_eq!(tasks[0].status, DownloadStatus::Queued);
         assert_eq!(tasks[0].error_message, None);
-        assert!(!try_mark_task_for_resume(&mut tasks, "dl-1"));
+        assert!(try_mark_task_for_resume(&mut tasks, "dl-1").is_none());
+    }
+
+    #[test]
+    fn files_to_delete_on_remove_protects_unrelated_final_files() {
+        let mut task = DownloadTask {
+            id: "dl-rm".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: Some(1024),
+            downloaded_bytes: 512,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 4,
+            requested_connections: Some(4),
+            segments: vec![],
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        // Active/paused task without finalization only deletes .part.
+        assert_eq!(
+            files_to_delete_on_remove(&task, None),
+            vec![PathBuf::from("Downloads").join("archive.zip.part")]
+        );
+
+        // If worker auto-renamed on collision during removal, delete the actual finalized file.
+        assert_eq!(
+            files_to_delete_on_remove(&task, Some("archive (1).zip")),
+            vec![
+                PathBuf::from("Downloads").join("archive.zip.part"),
+                PathBuf::from("Downloads").join("archive (1).zip"),
+            ]
+        );
+
+        // Completed task deletes both .part (if present) and task.filename.
+        task.status = DownloadStatus::Completed;
+        assert_eq!(
+            files_to_delete_on_remove(&task, None),
+            vec![
+                PathBuf::from("Downloads").join("archive.zip.part"),
+                PathBuf::from("Downloads").join("archive.zip"),
+            ]
+        );
     }
 }

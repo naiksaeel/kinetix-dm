@@ -27,6 +27,7 @@ pub async fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let sanitized = sanitize_settings(settings)?;
+    state.db.save_settings_async(sanitized.clone()).await?;
     let mut current = state.settings.write().await;
     *current = sanitized.clone();
     Ok(sanitized)

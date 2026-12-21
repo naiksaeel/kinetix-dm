@@ -1,6 +1,6 @@
-# KinetixDM — Phase 1 & 2 Fixes and Improvements
+# KinetixDM — Known Issues & Improvements
 
-Tracking bugs, specification mismatches, and technical improvements identified during the Phase 1 & 2 audit.
+Tracking bugs, specification mismatches, and technical improvements identified during Phase 1–3 audits.
 
 Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
@@ -81,3 +81,46 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Use CSS status tokens & add icon button accessibility labels (`src/components/downloads/DownloadRow.tsx`, `src/styles/tokens.css`, `src/components/layout/TitleToolbar.tsx`)**
   - Mapped `--color-status-done`, `--color-status-paused`, `--color-status-error`, and `--color-status-queued` in `src/styles/tokens.css` (`@theme inline`) and updated `DownloadRow.tsx` (`STATUS_BADGE_CLASSES`, `DOWNLOAD_STATUS`) to use semantic status tokens instead of hardcoded Tailwind palette colors.
   - Added `aria-label="Settings"` to the icon-only Settings button in `TitleToolbar.tsx`.
+
+---
+
+## 4. Phase 3 Follow-up Issues
+
+- `[DONE]` **Prevent in-flight SQLite checkpoints from resurrecting deleted downloads (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
+  - Added `update_task_if_exists` / `update_task_if_exists_async` (`UPDATE downloads ... WHERE id = ?1`, skipping segment replacement when `0` rows match) and shared `replace_segments_in_tx` / `completed_at_for_task` helpers in `sqlite.rs`.
+  - Kept `upsert_task_async` for initial creation in `create_and_enqueue_download` and switched `resume_download_by_id`, `run_download`, and the 150 ms ticker checkpoints to `update_task_if_exists_async` (with unit test `update_task_if_exists_does_not_resurrect_deleted_task`).
+
+- `[DONE]` **Wait for worker shutdown before deleting `.part` files on active removal (`src-tauri/src/commands/downloads.rs`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`)**
+  - Replaced bare `watch::Sender<bool>` entries in `AppState::cancel_tokens` with `ActiveTaskControl { cancel_tx, done_rx }`, registered prior to spawning `run_download_with_control` and signaled via an RAII `TaskDoneGuard` after `execute_transfer` drops `PositionalFile`.
+  - Raced `probe_url_cancellable` and `req.send()` against `cancel_rx`/`abort_rx`, and updated `remove_download_by_id(..., delete_file: true)` to await `wait_for_task_shutdown` (up to 5 s) before deleting `.part` and final files (with integration test).
+
+- `[DONE]` **Align `supports_ranged_resume` with `execute_transfer` for 0-byte files (`src-tauri/src/engine/mod.rs`)**
+  - Updated `supports_ranged_resume` to require `task.total_bytes.is_some_and(|total| total > 0)` and reused it in `execute_transfer`, ensuring 0-byte files download via plain `GET` without sending `Range` (with unit assertions and `empty_ranged_file_completes_without_range_416` integration test).
+
+- `[DONE]` **Preserve requested `connections` across `apply_reprobe_reset` (`src-tauri/src/engine/mod.rs`, `src-tauri/src/models/mod.rs`, `src-tauri/src/db/sqlite.rs`, `src-tauri/src/commands/downloads.rs`, `src/types/download.ts`)**
+  - Added `requested_connections: Option<usize>` on `DownloadTask` (with idempotent SQLite `ALTER TABLE` migration in `db/sqlite.rs`) populated in `create_and_enqueue_download`.
+  - Updated `apply_reprobe_reset` to split segments using `task.requested_connections.unwrap_or(task.connections)` while keeping `task.connections` equal to active `segments.len()` (with unit test `apply_reprobe_reset_preserves_requested_connections_across_fallback`).
+
+- `[DONE]` **Prevent rapid pause-then-resume from overwriting queued status with stale `Paused` snapshot (`src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`, `src-tauri/src/models/mod.rs`)**
+  - Added per-spawn `run_id` tracking (`AppState::claim_run_id`, `is_current_run`, `clear_run_id`, `ActiveTaskControl.run_id`) and run-checked `remove_cancel_token_if_run`.
+  - Updated `resume_download_by_id` to claim a new `run_id` atomically while setting `Queued`, await any still-exiting worker via `wait_for_task_shutdown` before persisting/spawning, and updated `run_download_with_control` to skip stale SQLite/UI finalization unless `is_current_run` holds and remove only its own `cancel_tokens` entry afterward (with unit test `stale_run_guard_protects_newer_run_tokens_and_state` and integration test `rapid_pause_then_resume_does_not_overwrite_with_stale_paused_status`).
+
+- `[DONE]` **Prevent delayed `download://progress` events from resurrecting removed tasks in the React UI (`src/hooks/useDownloadsWorkbench.ts`, `src/utils/downloadFilters.ts`, `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
+  - Passed `run_id` into `execute_transfer`, guarded pre-transfer emission, ticker updates/emissions/checkpoints, and final `sync_task_progress` with `state.is_current_run(&id, run_id)`, and moved `wait_for_task_shutdown` outside `if delete_file` in `remove_download_by_id` so removing an active task always waits for worker/ticker shutdown.
+  - Added pure helpers `applyProgressUpdate` and `shouldNotifyCompleted` in `src/utils/downloadFilters.ts` (with unit tests in `tests/downloadFilters.test.ts`), tracked `removedIdsRef` in `useDownloadsWorkbench` across `removeById` (rolling back only if removal fails and this call added the mark), `addDownload`, and `onDownloadProgress`, and filtered removed IDs out of `completedQueue`. Added integration test `active_removal_without_file_delete_waits_for_worker_shutdown`.
+
+- `[DONE]` **Do not mark already-finalized downloads as `Paused` on late pause signal (`src-tauri/src/engine/mod.rs`)**
+  - Added `TransferOutcome::Cancelled`, `RunOutcome` (`Completed` / `Paused` / `Failed`), and `apply_run_outcome` so `execute_transfer` returns `TransferOutcome::Cancelled` when stopped before finalization and `TransferOutcome::Finished(final_name)` once `finalize_part_file` succeeds.
+  - Removed the unconditional post-loop `*cancel_rx.borrow()` check in `run_download_with_control` so a late pause signal arriving after rename always finalizes as `DownloadStatus::Completed`, and guarded final mutation with `state.is_current_run(&id, run_id)`. Added unit tests `apply_run_outcome_maps_completed_paused_and_failed_explicitly` and `execute_transfer_returns_cancelled_when_cancel_signal_is_set`.
+
+- `[DONE]` **Validate `Content-Range` bounds and cap ranged segment writes (`src-tauri/src/engine/mod.rs`)**
+  - Added `parse_content_range_header`, `validate_segment_content_range`, and `exceeds_segment_boundary` (`ContentRangeError::Invalid` / `ContentRangeError::ResourceChanged`), passing `task.total_bytes` through `download_segment` -> `attempt_segment_transfer`.
+  - Ranged `206` responses now require a valid `Content-Range` matching `expected_start`, `end <= expected_end`, and matching `total` (triggering `ResourceChanged` reprobe on total mismatch), and incoming chunks are rejected before buffering/writing if they would exceed `seg.end_byte + 1` (with unit test `content_range_parsing_and_validation_enforce_bounds` and integration test `rejects_206_with_mismatched_content_range_instead_of_corrupting`).
+
+- `[DONE]` **Prevent `remove_download_by_id(..., delete_file: true)` racing with `finalize_part_file` from deleting the wrong file (`src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/downloads.rs`, `src-tauri/src/models/mod.rs`)**
+  - Guarded `finalize_part_file` with `if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id)` so removed/superseded runs return `TransferOutcome::Cancelled` without renaming `.part`.
+  - Added `finalized_filename: Arc<Mutex<Option<String>>>` on `ActiveTaskControl` populated immediately after `finalize_part_file` succeeds, and added `files_to_delete_on_remove` in `commands/downloads.rs` so `remove_download_by_id(..., delete_file: true)` deletes the actual renamed file if the worker finalized during removal and only deletes `task.filename` when `task.status == DownloadStatus::Completed` (with unit test `files_to_delete_on_remove_protects_unrelated_final_files`).
+
+- `[DONE]` **Avoid stale `RemoveDownloadModal` snapshot deleting a freshly completed file (`src/App.tsx`, `src/components/modals/RemoveDownloadModal.tsx`)**
+  - Replaced `pendingRemoveTask` state in `src/App.tsx` with `pendingRemoveId` and derived the live `pendingRemoveTask` via `useMemo` from `tasks`, clearing `pendingRemoveId` on close or successful removal.
+  - Updated `RemoveDownloadModal.tsx` to use `DOWNLOAD_STATUS.COMPLETED` and named booleans/labels, and replaced the `[task]`-keyed `deleteFile` effect with a `(taskId, isCompleted)`-scoped `deleteFileChoice` so progress ticks preserve the user's toggle while transitioning to `completed` immediately resets `deleteFile` to `false` and updates the label to `downloaded file`.

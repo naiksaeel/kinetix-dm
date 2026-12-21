@@ -31,13 +31,13 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 ---
 
 ## Phase 3 — Core Segmented Download Engine (MVP)
-- [DONE] Probe target URL (`HEAD` with fallback `GET Range: bytes=0-0`) for `Content-Length`, `Accept-Ranges`, `Content-Range`, and `Content-Disposition` filename detection (`src-tauri/src/engine/mod.rs`)
+- [DONE] Probe target URL (`HEAD` with fallback `GET Range: bytes=0-0`) for `Content-Length`, `Accept-Ranges`, `Content-Range`, `ETag`, `Last-Modified`, and `Content-Disposition` filename detection (`src-tauri/src/engine/mod.rs`)
 - [DONE] Implement single-stream fallback when servers do not support `Range` or `total_bytes` is unknown
 - [DONE] Implement multi-connection segmented downloader (`tokio` + `reqwest`) with configurable connections (default `8`) plus `ConnectionQueue` request pacing and `429` cooldown/recovery
 - [DONE] Pre-allocate `.part` file, write segment chunks at exact byte offsets, validate `.part` integrity on resume, and atomically finalize to unique filenames
-- [TODO] Persist download and segment byte progress in SQLite (`rusqlite`, WAL mode)
-- [IN PROGRESS] Support pause, resume across app restarts (with `If-Range` / `ETag` / `Last-Modified` verification), and clean cancel *(in-session pause/resume/cancel implemented; SQLite persistence and `ETag`/`If-Range` header validation pending)*
-- [TODO] Add automated Rust integration tests against a local mock HTTP Range server
+- [DONE] Persist download and segment byte progress in SQLite (`rusqlite`, WAL mode)
+- [DONE] Support pause, resume across app restarts (with `If-Range` / `ETag` / `Last-Modified` verification), and clean cancel
+- [DONE] Add automated Rust integration tests against a local mock HTTP Range server
 
 **Acceptance Criteria:** Multi-connection downloads saturate local/test bandwidth, pause/resume cleanly without corrupting bytes (verified by SHA-256), and survive app restart.
 
