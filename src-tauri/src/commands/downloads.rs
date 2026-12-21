@@ -230,16 +230,29 @@ async fn wait_for_task_shutdown(done_rx: &mut tokio::sync::watch::Receiver<bool>
     }
 }
 
+fn files_to_delete_on_remove(task: &DownloadTask, finalized_filename: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = vec![part_file_path(&task.save_dir, &task.filename)];
+    if let Some(name) = finalized_filename.map(str::trim).filter(|s| !s.is_empty()) {
+        paths.push(PathBuf::from(&task.save_dir).join(name));
+    } else if task.status == DownloadStatus::Completed {
+        paths.push(PathBuf::from(&task.save_dir).join(&task.filename));
+    }
+    paths
+}
+
 pub async fn remove_download_by_id(
     state: &Arc<AppState>,
     id: &str,
     delete_file: bool,
 ) -> Result<(), String> {
-    let mut done_rx = {
+    let active_control = {
         let tokens = state.cancel_tokens.read().await;
         tokens.get(id).map(|control| {
             let _ = control.cancel_tx.send(true);
-            control.done_rx.clone()
+            (
+                control.done_rx.clone(),
+                Arc::clone(&control.finalized_filename),
+            )
         })
     };
 
@@ -253,16 +266,20 @@ pub async fn remove_download_by_id(
 
     state.db.delete_task_async(id.to_string()).await?;
 
-    if let Some(ref mut rx) = done_rx {
-        wait_for_task_shutdown(rx).await;
+    let mut finalized_name = None;
+    if let Some((mut rx, finalized_slot)) = active_control {
+        wait_for_task_shutdown(&mut rx).await;
+        finalized_name = finalized_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
     }
 
     if delete_file {
         if let Some(task) = removed {
-            let final_path = PathBuf::from(&task.save_dir).join(&task.filename);
-            let part_path = part_file_path(&task.save_dir, &task.filename);
-            remove_file_with_retry(&part_path).await;
-            remove_file_with_retry(&final_path).await;
+            for path in files_to_delete_on_remove(&task, finalized_name.as_deref()) {
+                remove_file_with_retry(&path).await;
+            }
         }
     }
 
@@ -337,8 +354,12 @@ pub async fn open_downloaded_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{allocate_unique_filename, resolve_download_filename, try_mark_task_for_resume};
+    use super::{
+        allocate_unique_filename, files_to_delete_on_remove, resolve_download_filename,
+        try_mark_task_for_resume,
+    };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
+    use std::path::PathBuf;
 
     #[test]
     fn resolve_filename_prefers_requested_then_probed_then_decoded_url() {
@@ -420,5 +441,54 @@ mod tests {
         assert_eq!(tasks[0].status, DownloadStatus::Queued);
         assert_eq!(tasks[0].error_message, None);
         assert!(try_mark_task_for_resume(&mut tasks, "dl-1").is_none());
+    }
+
+    #[test]
+    fn files_to_delete_on_remove_protects_unrelated_final_files() {
+        let mut task = DownloadTask {
+            id: "dl-rm".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: Some(1024),
+            downloaded_bytes: 512,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 4,
+            requested_connections: Some(4),
+            segments: vec![],
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        // Active/paused task without finalization only deletes .part.
+        assert_eq!(
+            files_to_delete_on_remove(&task, None),
+            vec![PathBuf::from("Downloads").join("archive.zip.part")]
+        );
+
+        // If worker auto-renamed on collision during removal, delete the actual finalized file.
+        assert_eq!(
+            files_to_delete_on_remove(&task, Some("archive (1).zip")),
+            vec![
+                PathBuf::from("Downloads").join("archive.zip.part"),
+                PathBuf::from("Downloads").join("archive (1).zip"),
+            ]
+        );
+
+        // Completed task deletes both .part (if present) and task.filename.
+        task.status = DownloadStatus::Completed;
+        assert_eq!(
+            files_to_delete_on_remove(&task, None),
+            vec![
+                PathBuf::from("Downloads").join("archive.zip.part"),
+                PathBuf::from("Downloads").join("archive.zip"),
+            ]
+        );
     }
 }

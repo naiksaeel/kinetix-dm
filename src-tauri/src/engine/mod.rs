@@ -229,6 +229,7 @@ pub async fn spawn_download_task(
     }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
+    let finalized_filename = Arc::new(std::sync::Mutex::new(None));
     {
         let mut tokens = state.cancel_tokens.write().await;
         if !state.is_current_run(&id, run_id) {
@@ -240,13 +241,14 @@ pub async fn spawn_download_task(
                 run_id,
                 cancel_tx,
                 done_rx,
+                finalized_filename: Arc::clone(&finalized_filename),
             },
         );
     }
 
     tauri::async_runtime::spawn(async move {
         let _done_guard = TaskDoneGuard(done_tx);
-        run_download_with_control(app, state, id, run_id, cancel_rx).await;
+        run_download_with_control(app, state, id, run_id, cancel_rx, finalized_filename).await;
     });
 }
 
@@ -333,6 +335,7 @@ async fn run_download_with_control(
     id: String,
     run_id: u64,
     mut cancel_rx: watch::Receiver<bool>,
+    finalized_filename: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let mut restarted_on_change = false;
 
@@ -431,6 +434,7 @@ async fn run_download_with_control(
             &task_snapshot,
             run_id,
             cancel_rx.clone(),
+            Some(&finalized_filename),
         )
         .await
         {
@@ -637,6 +641,7 @@ async fn execute_transfer(
     task: &DownloadTask,
     run_id: u64,
     cancel_rx: watch::Receiver<bool>,
+    finalized_filename: Option<&Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<TransferOutcome, String> {
     let save_dir = PathBuf::from(&task.save_dir);
     tokio::fs::create_dir_all(&save_dir)
@@ -801,6 +806,10 @@ async fn execute_transfer(
         };
     }
 
+    if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id) {
+        return Ok(TransferOutcome::Cancelled);
+    }
+
     drop(shared_file);
     let finalized = finalize_part_file(&part_path, &final_path).await?;
     let final_name = finalized
@@ -808,6 +817,9 @@ async fn execute_transfer(
         .and_then(|n| n.to_str())
         .map(ToString::to_string)
         .unwrap_or_else(|| task.filename.clone());
+    if let Some(slot) = finalized_filename {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_name.clone());
+    }
     Ok(TransferOutcome::Finished(final_name))
 }
 
@@ -2029,6 +2041,7 @@ mod tests {
                     run_id: run_1,
                     cancel_tx: tx1,
                     done_rx: drx1,
+                    finalized_filename: Arc::new(std::sync::Mutex::new(None)),
                 },
             );
         }
@@ -2047,6 +2060,7 @@ mod tests {
                     run_id: run_2,
                     cancel_tx: tx2,
                     done_rx: drx2,
+                    finalized_filename: Arc::new(std::sync::Mutex::new(None)),
                 },
             );
         }
@@ -2154,7 +2168,7 @@ mod tests {
         let run_id = state.claim_run_id(&task.id);
         let (_cancel_tx, cancel_rx) = watch::channel(true);
 
-        let outcome = execute_transfer(None, &state, &task, run_id, cancel_rx)
+        let outcome = execute_transfer(None, &state, &task, run_id, cancel_rx, None)
             .await
             .unwrap();
         assert!(matches!(outcome, TransferOutcome::Cancelled));

@@ -125,6 +125,7 @@ pub struct ActiveTaskControl {
     pub run_id: u64,
     pub cancel_tx: watch::Sender<bool>,
     pub done_rx: watch::Receiver<bool>,
+    pub finalized_filename: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub struct AppState {
