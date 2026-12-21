@@ -1,4 +1,5 @@
 pub mod checksum;
+pub mod host_queue;
 pub mod limiter;
 
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use tokio::fs::OpenOptions;
 use tokio::sync::watch;
 
 use crate::engine::checksum::{verify_file_sha256, ChecksumError};
+use crate::engine::host_queue::{ConnectionQueue, QueuePermit};
 use crate::engine::limiter::{acquire_rate_limit, TokenBucketLimiter};
 use crate::models::{
     ActiveTaskControl, AppState, DownloadStatus, DownloadTask, SegmentProgress,
@@ -29,7 +31,6 @@ const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
 const DB_CHECKPOINT_TICKS: u32 = 10;
 const MAX_SEGMENT_RETRIES: u32 = 5;
 const MAX_RATE_LIMIT_RETRIES: u32 = 10;
-const REQUEST_PACE_MS: u64 = 100;
 
 pub struct ProbeResult {
     pub total_bytes: Option<u64>,
@@ -910,7 +911,11 @@ async fn execute_transfer(
     });
 
     let (abort_tx, abort_rx) = watch::channel(false);
-    let queue = Arc::new(ConnectionQueue::new(task.connections.max(1)));
+    let task_host_queue =
+        state
+            .host_queues
+            .register_task(&task.url, &task.id, task.connections.max(1));
+    let queue = task_host_queue.queue();
     let supports_ranges = supports_ranged_resume(task);
     let if_range = if supports_ranges {
         if_range_validator(task.etag.as_deref(), task.last_modified.as_deref()).map(ToString::to_string)
@@ -931,6 +936,7 @@ async fn execute_transfer(
             continue;
         }
         let client = state.client.clone();
+        let task_id_clone = task.id.clone();
         let url = task.url.clone();
         let progress_ref = Arc::clone(&progress);
         let file_ref = Arc::clone(&shared_file);
@@ -945,6 +951,7 @@ async fn execute_transfer(
         handles.push(tokio::spawn(async move {
             loop {
                 download_segment(
+                    task_id_clone.clone(),
                     client.clone(),
                     url.clone(),
                     Arc::clone(&progress_ref),
@@ -990,6 +997,7 @@ async fn execute_transfer(
             _ => {}
         }
     }
+    drop(task_host_queue);
 
     let _ = done_tx.send(true);
     let _ = ticker_handle.await;
@@ -1040,170 +1048,9 @@ async fn execute_transfer(
     Ok(TransferOutcome::Finished(final_name))
 }
 
-struct QueueState {
-    in_flight: usize,
-    initial_max: usize,
-    max_concurrent: usize,
-    cooldown_until: Option<Instant>,
-    last_reduction_at: Option<Instant>,
-    next_launch_at: Instant,
-    rate_limit_hits: u32,
-}
-
-struct ConnectionQueue {
-    state: std::sync::Mutex<QueueState>,
-    changed_tx: watch::Sender<u64>,
-    changed_rx: watch::Receiver<u64>,
-}
-
-struct QueuePermit {
-    queue: Arc<ConnectionQueue>,
-}
-
-impl Drop for QueuePermit {
-    fn drop(&mut self) {
-        self.queue.release();
-    }
-}
-
-impl ConnectionQueue {
-    fn new(max_concurrent: usize) -> Self {
-        let (changed_tx, changed_rx) = watch::channel(0u64);
-        let initial = max_concurrent.max(1);
-        Self {
-            state: std::sync::Mutex::new(QueueState {
-                in_flight: 0,
-                initial_max: initial,
-                max_concurrent: initial,
-                cooldown_until: None,
-                last_reduction_at: None,
-                next_launch_at: Instant::now(),
-                rate_limit_hits: 0,
-            }),
-            changed_tx,
-            changed_rx,
-        }
-    }
-
-    fn release(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.in_flight = s.in_flight.saturating_sub(1);
-        self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
-    }
-
-    fn on_segment_completed(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cooldown_clear = s
-            .cooldown_until
-            .map(|cd| Instant::now() >= cd + Duration::from_secs(3))
-            .unwrap_or(true);
-        if cooldown_clear && s.max_concurrent < s.initial_max {
-            s.max_concurrent += 1;
-            self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
-        }
-    }
-
-    fn on_rate_limited(&self, retry_after_secs: Option<u64>) -> Duration {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        // Debounce reductions so a single 429 burst across concurrent workers
-        // only steps down concurrency once instead of collapsing straight to 1.
-        let should_reduce = s
-            .last_reduction_at
-            .map(|prev| now.duration_since(prev) >= Duration::from_secs(2))
-            .unwrap_or(true);
-        if should_reduce {
-            s.rate_limit_hits = s.rate_limit_hits.saturating_add(1);
-            if s.max_concurrent > 1 {
-                s.max_concurrent = (s.max_concurrent / 2).max(1);
-            }
-            s.last_reduction_at = Some(now);
-        }
-
-        let hits = s.rate_limit_hits.max(1);
-        let cooldown_secs = retry_after_secs
-            .map(|secs| secs.clamp(1, 30))
-            .unwrap_or_else(|| (3u64 * (1u64 << (hits - 1).min(3))).min(24));
-        let delay = Duration::from_secs(cooldown_secs);
-        let until = now + delay;
-        s.cooldown_until = Some(match s.cooldown_until {
-            Some(prev) => prev.max(until),
-            None => until,
-        });
-        self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
-        delay
-    }
-
-    async fn acquire(
-        self: &Arc<Self>,
-        cancel_rx: &mut watch::Receiver<bool>,
-        abort_rx: &mut watch::Receiver<bool>,
-    ) -> Option<QueuePermit> {
-        let mut rx = self.changed_rx.clone();
-        loop {
-            if *cancel_rx.borrow() || *abort_rx.borrow() {
-                return None;
-            }
-
-            let wait_for = {
-                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = rx.borrow_and_update();
-                let now = Instant::now();
-                let earliest = match s.cooldown_until {
-                    Some(cd) => cd.max(s.next_launch_at),
-                    None => s.next_launch_at,
-                };
-
-                if s.in_flight < s.max_concurrent && now >= earliest {
-                    s.in_flight += 1;
-                    s.next_launch_at = now + Duration::from_millis(REQUEST_PACE_MS);
-                    return Some(QueuePermit {
-                        queue: Arc::clone(self),
-                    });
-                }
-
-                if now < earliest {
-                    Some(earliest.saturating_duration_since(now))
-                } else {
-                    None
-                }
-            };
-
-            match wait_for {
-                Some(dur) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(dur) => {}
-                        _ = rx.changed() => {}
-                        _ = cancel_rx.changed() => {
-                            if *cancel_rx.borrow() {
-                                return None;
-                            }
-                        }
-                        _ = abort_rx.changed() => {
-                            if *abort_rx.borrow() {
-                                return None;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        _ = rx.changed() => {}
-                        _ = cancel_rx.changed() => {
-                            if *cancel_rx.borrow() {
-                                return None;
-                            }
-                        }
-                        _ = abort_rx.changed() => {
-                            if *abort_rx.borrow() {
-                                return None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+enum AttemptOutcome {
+    Completed,
+    Yielded,
 }
 
 enum SegmentOutcomeError {
@@ -1269,6 +1116,7 @@ async fn flush_write_buffer(
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
+    task_id: String,
     client: reqwest::Client,
     url: String,
     progress: Arc<TransferProgress>,
@@ -1293,7 +1141,7 @@ async fn download_segment(
             return Ok(());
         }
 
-        let Some(_permit) = queue.acquire(&mut cancel_rx, &mut abort_rx).await else {
+        let Some(permit) = queue.acquire(&task_id, &mut cancel_rx, &mut abort_rx).await else {
             return Ok(());
         };
 
@@ -1314,14 +1162,19 @@ async fn download_segment(
             &mut abort_rx,
             &global_limiter,
             task_limiter.as_deref(),
+            &permit,
         )
         .await;
-        drop(_permit);
+        drop(permit);
 
         match result {
-            Ok(()) => {
+            Ok(AttemptOutcome::Completed) => {
                 queue.on_segment_completed();
                 return Ok(());
+            }
+            Ok(AttemptOutcome::Yielded) => {
+                attempt = 0;
+                continue;
             }
             Err(err) if err.resource_changed => return Err(SegmentOutcomeError::ResourceChanged),
             Err(err) if err.status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
@@ -1380,7 +1233,8 @@ async fn attempt_segment_transfer(
     abort_rx: &mut watch::Receiver<bool>,
     global_limiter: &TokenBucketLimiter,
     task_limiter: Option<&TokenBucketLimiter>,
-) -> Result<(), SegmentAttemptError> {
+    permit: &QueuePermit,
+) -> Result<AttemptOutcome, SegmentAttemptError> {
     write_buf.clear();
 
     let mut req = client.get(url);
@@ -1388,7 +1242,7 @@ async fn attempt_segment_transfer(
         let end_byte = progress.segment_end_byte(seg.index).unwrap_or(seg.end_byte);
         if *current_offset > end_byte {
             progress.mark_segment_completed(seg.index);
-            return Ok(());
+            return Ok(AttemptOutcome::Completed);
         }
         req = req.header(RANGE, format!("bytes={}-{}", *current_offset, end_byte));
         if let Some(validator) = if_range {
@@ -1403,7 +1257,7 @@ async fn attempt_segment_transfer(
     tokio::pin!(send_fut);
     let resp = loop {
         if *cancel_rx.borrow() || *abort_rx.borrow() {
-            return Ok(());
+            return Ok(AttemptOutcome::Completed);
         }
         tokio::select! {
             res = &mut send_fut => {
@@ -1417,12 +1271,12 @@ async fn attempt_segment_transfer(
             }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
-                    return Ok(());
+                    return Ok(AttemptOutcome::Completed);
                 }
             }
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
-                    return Ok(());
+                    return Ok(AttemptOutcome::Completed);
                 }
             }
         }
@@ -1476,14 +1330,14 @@ async fn attempt_segment_transfer(
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
-                    return Ok(());
+                    return Ok(AttemptOutcome::Completed);
                 }
                 continue;
             }
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
                     let _ = flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await;
-                    return Ok(());
+                    return Ok(AttemptOutcome::Completed);
                 }
                 continue;
             }
@@ -1535,7 +1389,7 @@ async fn attempt_segment_transfer(
         .await;
         if !rate_allowed {
             let _ = flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await;
-            return Ok(());
+            return Ok(AttemptOutcome::Completed);
         }
 
         let (write_slice, reached_end) = if supports_ranges {
@@ -1543,7 +1397,7 @@ async fn attempt_segment_transfer(
                 ChunkClaim::Done => {
                     flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
                     progress.mark_segment_completed(seg.index);
-                    return Ok(());
+                    return Ok(AttemptOutcome::Completed);
                 }
                 ChunkClaim::Take { len, reached_end } => (bytes.slice(..len), reached_end),
             }
@@ -1570,7 +1424,12 @@ async fn attempt_segment_transfer(
             last_flush = Instant::now();
             if reached_end {
                 progress.mark_segment_completed(seg.index);
-                return Ok(());
+                return Ok(AttemptOutcome::Completed);
+            }
+            let current_end = progress.segment_end_byte(seg.index).unwrap_or(request_end_byte);
+            let should_yield = supports_ranges && *current_offset <= current_end && permit.try_begin_yield();
+            if should_yield {
+                return Ok(AttemptOutcome::Yielded);
             }
             continue;
         }
@@ -1582,10 +1441,18 @@ async fn attempt_segment_transfer(
         if should_flush_buffer {
             flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
             last_flush = Instant::now();
+            if !reached_end {
+                let current_end = progress.segment_end_byte(seg.index).unwrap_or(request_end_byte);
+                let should_yield =
+                    supports_ranges && *current_offset <= current_end && permit.try_begin_yield();
+                if should_yield {
+                    return Ok(AttemptOutcome::Yielded);
+                }
+            }
         }
         if reached_end {
             progress.mark_segment_completed(seg.index);
-            return Ok(());
+            return Ok(AttemptOutcome::Completed);
         }
     }
 
@@ -1610,7 +1477,7 @@ async fn attempt_segment_transfer(
 
     progress.mark_segment_completed(seg.index);
 
-    Ok(())
+    Ok(AttemptOutcome::Completed)
 }
 
 async fn finalize_part_file(part_path: &Path, final_path: &Path) -> Result<PathBuf, String> {
@@ -1952,7 +1819,7 @@ mod tests {
         parse_content_disposition_filename, parse_content_range_header, parse_retry_after_seconds,
         percent_decode, remove_cancel_token_if_run, reset_task_progress, sanitize_filename,
         supports_ranged_resume, validate_segment_content_range, validate_segment_response_status,
-        write_vec_at_offset, ChunkClaim, ConnectionQueue, ContentRangeError, PositionalFile,
+        write_vec_at_offset, ChunkClaim, ContentRangeError, PositionalFile,
         ProbeResult, RunOutcome, TransferOutcome, TransferProgress, MIN_STEAL_SPLIT_BYTES,
     };
     use crate::models::{
@@ -2034,23 +1901,6 @@ mod tests {
             compute_retry_delay(2, Some(StatusCode::TOO_MANY_REQUESTS), None, 0),
             Duration::from_secs(4)
         );
-    }
-
-    #[test]
-    fn connection_queue_reduces_concurrency_on_rate_limit() {
-        let queue = ConnectionQueue::new(8);
-        let delay = queue.on_rate_limited(Some(4));
-        assert_eq!(delay, Duration::from_secs(4));
-        assert_eq!(queue.state.lock().unwrap().max_concurrent, 4);
-
-        // Concurrent 429s within the same 2s window should not collapse straight to 1.
-        queue.on_rate_limited(None);
-        assert_eq!(queue.state.lock().unwrap().max_concurrent, 4);
-
-        // Once cooldown has cleared, completed segments recover concurrency upward.
-        queue.state.lock().unwrap().cooldown_until = None;
-        queue.on_segment_completed();
-        assert_eq!(queue.state.lock().unwrap().max_concurrent, 5);
     }
 
     #[test]

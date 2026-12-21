@@ -46,8 +46,9 @@ src-tauri/src/
 │   ├── mod.rs
 │   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
-│   ├── mod.rs           # probe_url, build_segments, work-stealing TransferProgress, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+│   ├── mod.rs           # probe_url, build_segments, work-stealing TransferProgress, PositionalFile, If-Range resume, 150ms ticker
 │   ├── checksum.rs      # SHA-256 normalization, streaming file hashing, and pre-finalize verification
+│   ├── host_queue.rs    # Shared per-host ConnectionQueue with fair FIFO turns, 429 cooldown, and soft yielding
 │   └── limiter.rs       # Global & per-download debt-based async token-bucket rate limiter
 ├── clipboard/
 │   └── mod.rs           # Optional Windows clipboard URL watcher emitting clipboard://url-detected
