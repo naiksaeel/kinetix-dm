@@ -658,6 +658,77 @@ async fn active_removal_without_file_delete_waits_for_worker_shutdown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_206_with_mismatched_content_range_instead_of_corrupting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let total = 300 * 1024usize;
+    let body = vec![0xAAu8; 150 * 1024];
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let chunk = body.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let req = String::from_utf8_lossy(&req_buf);
+                if req.starts_with("HEAD ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    // Always respond with offset 0 regardless of requested segment start.
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        chunk.len() - 1,
+                        chunk.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&chunk).await;
+                }
+            });
+        }
+    });
+
+    let temp_dir = make_temp_dir("bad_content_range");
+    let state = Arc::new(AppState::new());
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/corrupt.bin"),
+            filename: Some("corrupt.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let finished = wait_for_task(&state, &created.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(finished.status, DownloadStatus::Error);
+    assert!(
+        finished
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Content-Range")),
+        "unexpected error: {:?}",
+        finished.error_message
+    );
+    assert!(!temp_dir.join("corrupt.bin").exists());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_ranged_file_completes_without_range_416() {
     let server_state = Arc::new(RwLock::new(MockServerState::new(Vec::new())));
     let addr = start_mock_server(Arc::clone(&server_state)).await;

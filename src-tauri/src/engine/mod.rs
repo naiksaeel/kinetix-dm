@@ -736,6 +736,7 @@ async fn execute_transfer(
     };
 
     let mut handles = Vec::with_capacity(task.segments.len());
+    let expected_total = task.total_bytes;
     for seg in &task.segments {
         if seg.status == DownloadStatus::Completed {
             continue;
@@ -758,6 +759,7 @@ async fn execute_transfer(
                 file_ref,
                 seg_clone,
                 supports_ranges,
+                expected_total,
                 if_range_clone,
                 cancel,
                 abort,
@@ -1044,6 +1046,7 @@ async fn download_segment(
     file: Arc<PositionalFile>,
     seg: SegmentProgress,
     supports_ranges: bool,
+    expected_total: Option<u64>,
     if_range: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
     mut abort_rx: watch::Receiver<bool>,
@@ -1071,6 +1074,7 @@ async fn download_segment(
             &file,
             &seg,
             supports_ranges,
+            expected_total,
             if_range.as_deref(),
             &mut current_offset,
             &mut write_buf,
@@ -1134,6 +1138,7 @@ async fn attempt_segment_transfer(
     file: &Arc<PositionalFile>,
     seg: &SegmentProgress,
     supports_ranges: bool,
+    expected_total: Option<u64>,
     if_range: Option<&str>,
     current_offset: &mut u64,
     write_buf: &mut Vec<u8>,
@@ -1199,6 +1204,30 @@ async fn attempt_segment_transfer(
         }
     })?;
 
+    if supports_ranges {
+        let content_range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        validate_segment_content_range(
+            seg.index,
+            content_range,
+            *current_offset,
+            seg.end_byte,
+            expected_total,
+        )
+        .map_err(|err| match err {
+            ContentRangeError::ResourceChanged(msg) => SegmentAttemptError {
+                message: msg,
+                retryable: false,
+                resource_changed: true,
+                status: Some(status),
+                retry_after_secs: None,
+            },
+            ContentRangeError::Invalid(msg) => SegmentAttemptError::fatal(msg),
+        })?;
+    }
+
     let mut stream = resp.bytes_stream();
     let mut last_flush = Instant::now();
 
@@ -1239,6 +1268,21 @@ async fn attempt_segment_transfer(
         };
         if bytes.is_empty() {
             continue;
+        }
+
+        let exceeds_boundary = supports_ranges
+            && exceeds_segment_boundary(
+                *current_offset,
+                write_buf.len(),
+                bytes.len(),
+                seg.end_byte,
+            );
+        if exceeds_boundary {
+            flush_write_buffer(file, progress, seg.index, current_offset, write_buf).await?;
+            return Err(SegmentAttemptError::fatal(format!(
+                "Segment {} exceeded boundary (end byte {})",
+                seg.index, seg.end_byte
+            )));
         }
 
         let buffer_would_overflow =
@@ -1528,6 +1572,95 @@ fn validate_segment_response_status(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ContentRangeError {
+    Invalid(String),
+    ResourceChanged(String),
+}
+
+fn parse_content_range_header(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let mut parts = header_val.trim().split_ascii_whitespace();
+    let unit = parts.next()?;
+    let range_spec = parts.next()?;
+    if parts.next().is_some() || !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+
+    let (range_part, total_part) = range_spec.split_once('/')?;
+    if range_part == "*" {
+        return None;
+    }
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.parse::<u64>().ok()?;
+    let end = end_str.parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+
+    let total = if total_part == "*" {
+        None
+    } else {
+        let parsed = total_part.parse::<u64>().ok()?;
+        if parsed <= end {
+            return None;
+        }
+        Some(parsed)
+    };
+
+    Some((start, end, total))
+}
+
+fn validate_segment_content_range(
+    seg_index: usize,
+    content_range: Option<&str>,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: Option<u64>,
+) -> Result<(), ContentRangeError> {
+    let raw = content_range.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        ContentRangeError::Invalid(format!(
+            "Segment {seg_index} missing Content-Range header on HTTP 206 response"
+        ))
+    })?;
+
+    let (start, end, total) = parse_content_range_header(raw).ok_or_else(|| {
+        ContentRangeError::Invalid(format!(
+            "Segment {seg_index} invalid Content-Range header: {raw}"
+        ))
+    })?;
+
+    let total_mismatch = matches!((expected_total, total), (Some(exp), Some(actual)) if exp != actual);
+    if total_mismatch {
+        return Err(ContentRangeError::ResourceChanged(format!(
+            "Segment {seg_index} remote total size changed (Content-Range: {raw})"
+        )));
+    }
+    if start != expected_start {
+        return Err(ContentRangeError::Invalid(format!(
+            "Segment {seg_index} Content-Range start {start} did not match requested offset {expected_start}"
+        )));
+    }
+    if end > expected_end {
+        return Err(ContentRangeError::Invalid(format!(
+            "Segment {seg_index} Content-Range end {end} exceeded segment boundary {expected_end}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn exceeds_segment_boundary(
+    current_offset: u64,
+    buffered_len: usize,
+    incoming_len: usize,
+    seg_end_byte: u64,
+) -> bool {
+    let segment_limit = seg_end_byte.saturating_add(1);
+    let buffered_end = current_offset.saturating_add(buffered_len as u64);
+    let remaining = segment_limit.saturating_sub(buffered_end);
+    (incoming_len as u64) > remaining
+}
+
 fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
     if let Some(app_handle) = app {
         let _ = app_handle.emit(PROGRESS_EVENT, task);
@@ -1538,12 +1671,13 @@ fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
 mod tests {
     use super::{
         apply_reprobe_reset, apply_run_outcome, build_segments, compute_retry_delay,
-        execute_transfer, if_range_validator, is_part_file_valid_for_resume, is_retryable_status,
-        mark_task_completed, parse_content_disposition_filename, parse_retry_after_seconds,
+        exceeds_segment_boundary, execute_transfer, if_range_validator,
+        is_part_file_valid_for_resume, is_retryable_status, mark_task_completed,
+        parse_content_disposition_filename, parse_content_range_header, parse_retry_after_seconds,
         percent_decode, remove_cancel_token_if_run, reset_task_progress, sanitize_filename,
-        supports_ranged_resume, validate_segment_response_status, write_vec_at_offset,
-        ConnectionQueue, PositionalFile, ProbeResult, RunOutcome, TransferOutcome,
-        TransferProgress,
+        supports_ranged_resume, validate_segment_content_range, validate_segment_response_status,
+        write_vec_at_offset, ConnectionQueue, ContentRangeError, PositionalFile, ProbeResult,
+        RunOutcome, TransferOutcome, TransferProgress,
     };
     use crate::models::{
         ActiveTaskControl, AppState, DownloadStatus, DownloadTask, FileCategory,
@@ -2028,5 +2162,46 @@ mod tests {
         assert!(!temp_dir.join("unreachable.bin").exists());
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[test]
+    fn content_range_parsing_and_validation_enforce_bounds() {
+        assert_eq!(
+            parse_content_range_header("bytes 0-99/1000"),
+            Some((0, 99, Some(1000)))
+        );
+        assert_eq!(
+            parse_content_range_header("Bytes 50-99/*"),
+            Some((50, 99, None))
+        );
+        assert_eq!(parse_content_range_header("bytes */1000"), None);
+        assert_eq!(parse_content_range_header("bytes 100-50/1000"), None);
+        assert_eq!(parse_content_range_header("bytes 0-1000/1000"), None);
+        assert_eq!(parse_content_range_header("items 0-10/20"), None);
+
+        assert!(validate_segment_content_range(0, Some("bytes 100-199/500"), 100, 199, Some(500)).is_ok());
+        // Valid subrange shorter than requested end is allowed; premature-EOF retry fetches the rest.
+        assert!(validate_segment_content_range(0, Some("bytes 100-149/500"), 100, 199, Some(500)).is_ok());
+        assert!(matches!(
+            validate_segment_content_range(0, None, 100, 199, Some(500)),
+            Err(ContentRangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_segment_content_range(0, Some("bytes 0-199/500"), 100, 199, Some(500)),
+            Err(ContentRangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_segment_content_range(0, Some("bytes 100-200/500"), 100, 199, Some(500)),
+            Err(ContentRangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_segment_content_range(0, Some("bytes 100-199/600"), 100, 199, Some(500)),
+            Err(ContentRangeError::ResourceChanged(_))
+        ));
+
+        assert!(!exceeds_segment_boundary(100, 0, 100, 199));
+        assert!(exceeds_segment_boundary(100, 0, 101, 199));
+        assert!(!exceeds_segment_boundary(100, 50, 50, 199));
+        assert!(exceeds_segment_boundary(100, 50, 51, 199));
     }
 }
