@@ -413,6 +413,23 @@ fn resolve_save_dir(save_dir: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn resolve_child_file_path(save_dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return Err("Filename cannot be empty".to_string());
+    }
+    let has_separator = trimmed.contains(['/', '\\']);
+    let mut components = Path::new(trimmed).components();
+    let is_single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if has_separator || !is_single_normal {
+        return Err(
+            "Invalid filename: must be a single file name inside the save directory".to_string(),
+        );
+    }
+    Ok(save_dir.join(trimmed))
+}
+
 #[tauri::command]
 pub async fn open_download_folder(
     app: AppHandle,
@@ -422,7 +439,7 @@ pub async fn open_download_folder(
     let abs_dir = resolve_save_dir(&save_dir)?;
 
     if let Some(name) = filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let file_path = abs_dir.join(name);
+        let file_path = resolve_child_file_path(&abs_dir, name)?;
         if file_path.exists() {
             return app
                 .opener()
@@ -443,7 +460,7 @@ pub async fn open_downloaded_file(
     filename: String,
 ) -> Result<(), String> {
     let abs_dir = resolve_save_dir(&save_dir)?;
-    let file_path = abs_dir.join(filename.trim());
+    let file_path = resolve_child_file_path(&abs_dir, &filename)?;
     app.opener()
         .open_path(file_path.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| format!("Failed to open file: {e}"))
@@ -452,8 +469,8 @@ pub async fn open_downloaded_file(
 #[cfg(test)]
 mod tests {
     use super::{
-        allocate_unique_filename, files_to_delete_on_remove, resolve_download_filename,
-        try_mark_task_for_resume,
+        allocate_unique_filename, files_to_delete_on_remove, resolve_child_file_path,
+        resolve_download_filename, try_mark_task_for_resume,
     };
     use crate::models::{DownloadStatus, DownloadTask, FileCategory};
     use std::path::PathBuf;
@@ -640,5 +657,22 @@ mod tests {
             tasks.iter().find(|t| t.id == "dl-done").unwrap().status,
             DownloadStatus::Completed
         );
+    }
+
+    #[test]
+    fn resolve_child_file_path_rejects_traversal_and_absolute_paths() {
+        let base = std::path::Path::new("Downloads");
+        assert_eq!(
+            resolve_child_file_path(base, "  archive.zip  ").unwrap(),
+            base.join("archive.zip")
+        );
+        assert!(resolve_child_file_path(base, "").is_err());
+        assert!(resolve_child_file_path(base, "   ").is_err());
+        assert!(resolve_child_file_path(base, "..").is_err());
+        assert!(resolve_child_file_path(base, "../secret.txt").is_err());
+        assert!(resolve_child_file_path(base, "sub\\file.zip").is_err());
+        assert!(resolve_child_file_path(base, "sub/file.zip").is_err());
+        assert!(resolve_child_file_path(base, "C:\\Windows\\System32\\cmd.exe").is_err());
+        assert!(resolve_child_file_path(base, "/etc/passwd").is_err());
     }
 }
