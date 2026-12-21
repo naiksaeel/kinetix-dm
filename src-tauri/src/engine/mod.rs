@@ -252,7 +252,42 @@ pub async fn spawn_download_task(
 
 enum TransferOutcome {
     Finished(String),
+    Cancelled,
     ResourceChanged,
+}
+
+enum RunOutcome {
+    Completed(String),
+    Paused,
+    Failed(String),
+}
+
+fn apply_run_outcome(task: &mut DownloadTask, outcome: RunOutcome) {
+    task.speed_bps = 0.0;
+    task.eta_seconds = None;
+    match outcome {
+        RunOutcome::Completed(final_name) => {
+            task.filename = final_name;
+            mark_task_completed(task);
+        }
+        RunOutcome::Paused => {
+            task.status = DownloadStatus::Paused;
+            for seg in &mut task.segments {
+                if seg.status == DownloadStatus::Downloading {
+                    seg.status = DownloadStatus::Paused;
+                }
+            }
+        }
+        RunOutcome::Failed(err) => {
+            task.status = DownloadStatus::Error;
+            task.error_message = Some(err);
+            for seg in &mut task.segments {
+                if seg.status == DownloadStatus::Downloading {
+                    seg.status = DownloadStatus::Error;
+                }
+            }
+        }
+    }
 }
 
 fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
@@ -301,9 +336,9 @@ async fn run_download_with_control(
 ) {
     let mut restarted_on_change = false;
 
-    let result: Result<String, String> = loop {
+    let outcome = loop {
         if *cancel_rx.borrow() {
-            break Ok(String::new());
+            break RunOutcome::Paused;
         }
 
         let resume_meta = {
@@ -349,7 +384,7 @@ async fn run_download_with_control(
         };
 
         if *cancel_rx.borrow() {
-            break Ok(String::new());
+            break RunOutcome::Paused;
         }
 
         let task_snapshot = {
@@ -399,7 +434,10 @@ async fn run_download_with_control(
         )
         .await
         {
-            Ok(TransferOutcome::Finished(final_name)) => break Ok(final_name),
+            Ok(TransferOutcome::Finished(final_name)) => {
+                break RunOutcome::Completed(final_name);
+            }
+            Ok(TransferOutcome::Cancelled) => break RunOutcome::Paused,
             Ok(TransferOutcome::ResourceChanged) if !restarted_on_change => {
                 restarted_on_change = true;
                 match probe_url_cancellable(&state.client, &task_snapshot.url, &mut cancel_rx).await {
@@ -417,46 +455,24 @@ async fn run_download_with_control(
                             task.last_modified = None;
                         }
                     }
-                    None => break Ok(String::new()),
+                    None => break RunOutcome::Paused,
                 }
             }
             Ok(TransferOutcome::ResourceChanged) => {
-                break Err("Remote file changed during transfer; please retry".to_string());
+                break RunOutcome::Failed(
+                    "Remote file changed during transfer; please retry".to_string(),
+                );
             }
-            Err(err) => break Err(err),
+            Err(err) => break RunOutcome::Failed(err),
         }
     };
 
-    let paused = *cancel_rx.borrow();
     let final_snapshot = {
         let mut tasks = state.tasks.write().await;
-        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
-            task.speed_bps = 0.0;
-            task.eta_seconds = None;
-            if paused {
-                task.status = DownloadStatus::Paused;
-                for seg in &mut task.segments {
-                    if seg.status == DownloadStatus::Downloading {
-                        seg.status = DownloadStatus::Paused;
-                    }
-                }
-            } else {
-                match result {
-                    Ok(final_name) => {
-                        task.filename = final_name;
-                        mark_task_completed(task);
-                    }
-                    Err(err) => {
-                        task.status = DownloadStatus::Error;
-                        task.error_message = Some(err);
-                        for seg in &mut task.segments {
-                            if seg.status == DownloadStatus::Downloading {
-                                seg.status = DownloadStatus::Error;
-                            }
-                        }
-                    }
-                }
-            }
+        if !state.is_current_run(&id, run_id) {
+            None
+        } else if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+            apply_run_outcome(task, outcome);
             Some(task.clone())
         } else {
             None
@@ -774,7 +790,7 @@ async fn execute_transfer(
     }
 
     if *cancel_rx.borrow() {
-        return Ok(TransferOutcome::Finished(task.filename.clone()));
+        return Ok(TransferOutcome::Cancelled);
     }
     if let Some(err) = first_error {
         return match err {
@@ -1521,12 +1537,13 @@ fn emit_task(app: Option<&AppHandle>, task: &DownloadTask) {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_reprobe_reset, build_segments, compute_retry_delay, if_range_validator,
-        is_part_file_valid_for_resume, is_retryable_status, mark_task_completed,
-        parse_content_disposition_filename, parse_retry_after_seconds, percent_decode,
-        remove_cancel_token_if_run, reset_task_progress, sanitize_filename, supports_ranged_resume,
-        validate_segment_response_status, write_vec_at_offset, ConnectionQueue, PositionalFile,
-        ProbeResult, TransferProgress,
+        apply_reprobe_reset, apply_run_outcome, build_segments, compute_retry_delay,
+        execute_transfer, if_range_validator, is_part_file_valid_for_resume, is_retryable_status,
+        mark_task_completed, parse_content_disposition_filename, parse_retry_after_seconds,
+        percent_decode, remove_cancel_token_if_run, reset_task_progress, sanitize_filename,
+        supports_ranged_resume, validate_segment_response_status, write_vec_at_offset,
+        ConnectionQueue, PositionalFile, ProbeResult, RunOutcome, TransferOutcome,
+        TransferProgress,
     };
     use crate::models::{
         ActiveTaskControl, AppState, DownloadStatus, DownloadTask, FileCategory,
@@ -1916,5 +1933,100 @@ mod tests {
 
         state.clear_run_id("dl-race");
         assert!(!state.is_current_run("dl-race", run_2));
+    }
+
+    #[test]
+    fn apply_run_outcome_maps_completed_paused_and_failed_explicitly() {
+        let mut segments = build_segments(Some(1024 * 1024), 2, true);
+        segments[0].status = DownloadStatus::Completed;
+        segments[0].downloaded_bytes = 512 * 1024;
+        segments[1].status = DownloadStatus::Downloading;
+        segments[1].downloaded_bytes = 128;
+
+        let base_task = DownloadTask {
+            id: "dl-outcome".to_string(),
+            url: "https://example.com/archive.zip".to_string(),
+            filename: "archive.zip".to_string(),
+            save_dir: "Downloads".to_string(),
+            category: FileCategory::Compressed,
+            total_bytes: Some(1024 * 1024),
+            downloaded_bytes: 512 * 1024 + 128,
+            speed_bps: 4096.0,
+            eta_seconds: Some(10.0),
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 2,
+            requested_connections: Some(2),
+            segments,
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+
+        let mut completed = base_task.clone();
+        apply_run_outcome(&mut completed, RunOutcome::Completed("archive (1).zip".to_string()));
+        assert_eq!(completed.status, DownloadStatus::Completed);
+        assert_eq!(completed.filename, "archive (1).zip");
+        assert_eq!(completed.speed_bps, 0.0);
+        assert_eq!(completed.eta_seconds, None);
+        assert_eq!(completed.downloaded_bytes, 1024 * 1024);
+        assert!(completed.segments.iter().all(|s| s.status == DownloadStatus::Completed));
+
+        let mut paused = base_task.clone();
+        apply_run_outcome(&mut paused, RunOutcome::Paused);
+        assert_eq!(paused.status, DownloadStatus::Paused);
+        assert_eq!(paused.speed_bps, 0.0);
+        assert_eq!(paused.eta_seconds, None);
+        assert_eq!(paused.segments[0].status, DownloadStatus::Completed);
+        assert_eq!(paused.segments[1].status, DownloadStatus::Paused);
+
+        let mut failed = base_task;
+        apply_run_outcome(&mut failed, RunOutcome::Failed("disk full".to_string()));
+        assert_eq!(failed.status, DownloadStatus::Error);
+        assert_eq!(failed.error_message.as_deref(), Some("disk full"));
+        assert_eq!(failed.segments[0].status, DownloadStatus::Completed);
+        assert_eq!(failed.segments[1].status, DownloadStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn execute_transfer_returns_cancelled_when_cancel_signal_is_set() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("kinetixdm_cancel_test_{unique}"));
+        let state = Arc::new(AppState::new());
+        let task = DownloadTask {
+            id: "dl-cancel".to_string(),
+            url: "http://127.0.0.1:9/unreachable.bin".to_string(),
+            filename: "unreachable.bin".to_string(),
+            save_dir: temp_dir.to_string_lossy().to_string(),
+            category: FileCategory::Documents,
+            total_bytes: Some(1024),
+            downloaded_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status: DownloadStatus::Downloading,
+            supports_ranges: true,
+            connections: 1,
+            requested_connections: Some(1),
+            segments: build_segments(Some(1024), 1, true),
+            etag: None,
+            last_modified: None,
+            error_message: None,
+            created_at: "0".to_string(),
+        };
+        let run_id = state.claim_run_id(&task.id);
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+
+        let outcome = execute_transfer(None, &state, &task, run_id, cancel_rx)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Cancelled));
+        assert!(temp_dir.join("unreachable.bin.part").exists());
+        assert!(!temp_dir.join("unreachable.bin").exists());
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 }
