@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod commands;
 pub mod db;
 pub mod engine;
@@ -35,8 +36,10 @@ pub fn run() {
                 }
             };
 
-            app.manage(Arc::new(app_state));
+            let state_arc = Arc::new(app_state);
+            app.manage(Arc::clone(&state_arc));
             tray::setup_tray(app)?;
+            clipboard::spawn_clipboard_watcher(app.handle().clone(), state_arc);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -4,6 +4,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+use crate::engine::checksum::normalize_sha256;
 use crate::engine::{
     build_segments, emit_task, enqueue_download_task, part_file_path, probe_url,
     sanitize_filename, split_filename_stem_ext,
@@ -77,6 +78,7 @@ pub async fn create_and_enqueue_download(
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http:// and https:// URLs are supported".to_string());
     }
+    let sha256_expected = normalize_sha256(request.sha256_expected.as_deref())?;
 
     let settings = state.settings.read().await.clone();
     let save_dir = request
@@ -124,6 +126,7 @@ pub async fn create_and_enqueue_download(
             connections,
             requested_connections: Some(requested_conns),
             speed_limit_bps: request.speed_limit_bps.filter(|&bps| bps > 0),
+            sha256_expected,
             segments,
             etag: probe.etag,
             last_modified: probe.last_modified,
@@ -496,6 +499,7 @@ mod tests {
             connections: 8,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -526,6 +530,7 @@ mod tests {
             connections: 8,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -556,6 +561,7 @@ mod tests {
             connections: 4,
             requested_connections: Some(4),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -609,6 +615,7 @@ mod tests {
                 connections: 1,
                 requested_connections: Some(1),
                 speed_limit_bps: None,
+                sha256_expected: None,
                 segments: vec![],
                 etag: None,
                 last_modified: None,

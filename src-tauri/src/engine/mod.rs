@@ -1,3 +1,4 @@
+pub mod checksum;
 pub mod limiter;
 
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::sync::watch;
 
+use crate::engine::checksum::verify_file_sha256;
 use crate::engine::limiter::{acquire_rate_limit, TokenBucketLimiter};
 use crate::models::{
     ActiveTaskControl, AppState, DownloadStatus, DownloadTask, SegmentProgress,
@@ -1000,6 +1002,9 @@ async fn execute_transfer(
     }
 
     drop(shared_file);
+    if let Some(expected_hash) = task.sha256_expected.as_deref() {
+        verify_file_sha256(&part_path, expected_hash).await?;
+    }
     let finalized = finalize_part_file(&part_path, &final_path).await?;
     let final_name = finalized
         .file_name()
@@ -1969,6 +1974,7 @@ mod tests {
             connections: 1,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2044,6 +2050,7 @@ mod tests {
             connections: 1,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2134,6 +2141,7 @@ mod tests {
             connections: 4,
             requested_connections: Some(4),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2231,6 +2239,7 @@ mod tests {
             connections: 8,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: build_segments(Some(2 * 1024 * 1024), 8, true),
             etag: Some("\"v1\"".to_string()),
             last_modified: None,
@@ -2346,6 +2355,7 @@ mod tests {
             connections: 2,
             requested_connections: Some(2),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2401,6 +2411,7 @@ mod tests {
             connections: 1,
             requested_connections: Some(1),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: build_segments(Some(1024), 1, true),
             etag: None,
             last_modified: None,
@@ -2479,6 +2490,7 @@ mod tests {
             connections: 2,
             requested_connections: Some(2),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: build_segments(Some(total), 2, true),
             etag: None,
             last_modified: None,
@@ -2552,6 +2564,7 @@ mod tests {
             connections: 2,
             requested_connections: Some(2),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: build_segments(Some(total), 2, true),
             etag: None,
             last_modified: None,

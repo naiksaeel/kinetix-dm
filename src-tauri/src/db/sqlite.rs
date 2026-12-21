@@ -114,7 +114,8 @@ impl Database {
                 .prepare(
                     "SELECT id, url, filename, save_dir, category, total_bytes, downloaded_bytes,
                             status, supports_ranges, etag, last_modified, connections,
-                            requested_connections, error_message, created_at, speed_limit_bps
+                            requested_connections, error_message, created_at, speed_limit_bps,
+                            sha256_expected
                      FROM downloads
                      ORDER BY rowid DESC",
                 )
@@ -146,6 +147,7 @@ impl Database {
                         connections: connections_i64.max(1) as usize,
                         requested_connections: requested_conns_i64.map(|v| v.clamp(1, 16) as usize),
                         speed_limit_bps: speed_limit_i64.and_then(|v| (v > 0).then_some(v as u64)),
+                        sha256_expected: row.get(16)?,
                         segments: Vec::new(),
                         etag: row.get(9)?,
                         last_modified: row.get(10)?,
@@ -394,9 +396,10 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
         "INSERT INTO downloads (
             id, url, final_url, filename, save_dir, category, total_bytes,
             downloaded_bytes, status, supports_ranges, etag, last_modified,
-            connections, requested_connections, speed_limit_bps, error_message, created_at, completed_at
+            connections, requested_connections, speed_limit_bps, sha256_expected,
+            error_message, created_at, completed_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             final_url = excluded.final_url,
@@ -412,6 +415,7 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             connections = excluded.connections,
             requested_connections = excluded.requested_connections,
             speed_limit_bps = excluded.speed_limit_bps,
+            sha256_expected = excluded.sha256_expected,
             error_message = excluded.error_message,
             completed_at = COALESCE(excluded.completed_at, downloads.completed_at)",
         params![
@@ -430,6 +434,7 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             task.connections as i64,
             task.requested_connections.map(|v| v as i64),
             task.speed_limit_bps.map(|v| v as i64),
+            task.sha256_expected.as_deref(),
             task.error_message.as_deref(),
             &task.created_at,
             completed_at.as_deref(),
@@ -463,8 +468,9 @@ fn update_task_if_exists_in_tx(
                 connections = ?13,
                 requested_connections = ?14,
                 speed_limit_bps = ?15,
-                error_message = ?16,
-                completed_at = COALESCE(?17, completed_at)
+                sha256_expected = ?16,
+                error_message = ?17,
+                completed_at = COALESCE(?18, completed_at)
              WHERE id = ?1",
             params![
                 &task.id,
@@ -482,6 +488,7 @@ fn update_task_if_exists_in_tx(
                 task.connections as i64,
                 task.requested_connections.map(|v| v as i64),
                 task.speed_limit_bps.map(|v| v as i64),
+                task.sha256_expected.as_deref(),
                 task.error_message.as_deref(),
                 completed_at.as_deref(),
             ],
@@ -558,6 +565,7 @@ mod tests {
             connections: 2,
             requested_connections: Some(8),
             speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![
                 SegmentProgress {
                     index: 0,

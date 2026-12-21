@@ -48,7 +48,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 - [DONE] Token-bucket rate limiter (global bandwidth cap + per-download cap)
 - [DONE] Dynamic segment work-stealing (split remaining bytes of slow segments when fast ones finish)
 - [DONE] Windows system tray icon (`Hide/Show`, `Pause All`, `Resume All`, `Exit`) with low-RAM background mode
-- [IN PROGRESS] Optional clipboard URL watcher + "Open file" / "Open containing folder" + SHA-256 checksum verifier *(`open_download_folder` and `open_downloaded_file` implemented; clipboard watcher and SHA-256 verifier pending)*
+- [DONE] Optional clipboard URL watcher + "Open file" / "Open containing folder" + SHA-256 checksum verifier
 
 **Acceptance Criteria:** Background tray mode idles cleanly; speed limit holds within ±5%; queue promotes pending downloads automatically.
 

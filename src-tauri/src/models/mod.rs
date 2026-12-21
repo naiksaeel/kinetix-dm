@@ -74,6 +74,8 @@ pub struct DownloadTask {
     pub requested_connections: Option<usize>,
     #[serde(default)]
     pub speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub sha256_expected: Option<String>,
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub etag: Option<String>,
@@ -91,8 +93,6 @@ pub struct AddDownloadRequest {
     pub save_dir: Option<String>,
     pub connections: Option<usize>,
     pub speed_limit_bps: Option<u64>,
-    // Reserved for Phase 4 SHA-256 verification.
-    #[allow(dead_code)]
     pub sha256_expected: Option<String>,
 }
 
@@ -143,6 +143,7 @@ pub struct AppState {
     next_run_id: AtomicU64,
     latest_run_ids: std::sync::Mutex<HashMap<String, u64>>,
     minimize_to_tray: AtomicBool,
+    clipboard_watch: AtomicBool,
     exiting: AtomicBool,
 }
 
@@ -163,6 +164,7 @@ impl AppState {
         let default_settings = AppSettings::default();
         let initial_limit = default_settings.global_speed_limit_bps;
         let initial_minimize_to_tray = default_settings.minimize_to_tray;
+        let initial_clipboard_watch = default_settings.clipboard_watch;
         Self {
             tasks: RwLock::new(Vec::new()),
             settings: RwLock::new(default_settings),
@@ -175,6 +177,7 @@ impl AppState {
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
             minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            clipboard_watch: AtomicBool::new(initial_clipboard_watch),
             exiting: AtomicBool::new(false),
         }
     }
@@ -185,6 +188,7 @@ impl AppState {
         let initial_seq = (recovered_tasks.len() as u64).saturating_add(1);
         let initial_limit = loaded_settings.global_speed_limit_bps;
         let initial_minimize_to_tray = loaded_settings.minimize_to_tray;
+        let initial_clipboard_watch = loaded_settings.clipboard_watch;
         Ok(Self {
             tasks: RwLock::new(recovered_tasks),
             settings: RwLock::new(loaded_settings),
@@ -197,6 +201,7 @@ impl AppState {
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
             minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            clipboard_watch: AtomicBool::new(initial_clipboard_watch),
             exiting: AtomicBool::new(false),
         })
     }
@@ -238,6 +243,14 @@ impl AppState {
 
     pub fn set_minimize_to_tray(&self, enabled: bool) {
         self.minimize_to_tray.store(enabled, Ordering::Release);
+    }
+
+    pub fn should_watch_clipboard(&self) -> bool {
+        self.clipboard_watch.load(Ordering::Acquire)
+    }
+
+    pub fn set_clipboard_watch(&self, enabled: bool) {
+        self.clipboard_watch.store(enabled, Ordering::Release);
     }
 
     pub fn request_exit(&self) {

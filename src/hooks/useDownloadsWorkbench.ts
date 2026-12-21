@@ -16,6 +16,7 @@ export function useDownloadsWorkbench() {
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
+  const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
   const removedIdsRef = useRef<Set<string>>(new Set());
@@ -76,9 +77,26 @@ export function useDownloadsWorkbench() {
         if (active) setActionError(formatError(err));
       });
 
+    let unlistenClipboard: (() => void) | undefined;
+    void tauriApi
+      .onClipboardUrl((detectedUrl) => {
+        if (active) setClipboardUrl(detectedUrl);
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenClipboard = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
     return () => {
       active = false;
       unlisten?.();
+      unlistenClipboard?.();
     };
   }, []);
 
@@ -138,6 +156,8 @@ export function useDownloadsWorkbench() {
     tasks,
     settings,
     completedQueue,
+    clipboardUrl,
+    clearClipboardUrl: () => setClipboardUrl(null),
     actionError,
     dismissError: () => setActionError(null),
     shiftCompleted: () => setCompletedQueue((prev) => prev.slice(1)),

@@ -17,6 +17,7 @@ import { CONNECTIONS_BOUNDS, parseBoundedInteger } from "@/utils/settingsForm";
 
 interface AddDownloadModalProps {
   open: boolean;
+  initialUrl?: string | null;
   defaultConnections: number;
   defaultSaveDir: string;
   onClose: () => void;
@@ -25,6 +26,7 @@ interface AddDownloadModalProps {
 
 export function AddDownloadModal({
   open,
+  initialUrl,
   defaultConnections,
   defaultSaveDir,
   onClose,
@@ -33,6 +35,7 @@ export function AddDownloadModal({
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
+  const [sha256, setSha256] = useState("");
   const [connectionsInput, setConnectionsInput] = useState(() =>
     String(defaultConnections),
   );
@@ -43,9 +46,12 @@ export function AddDownloadModal({
     if (open) {
       setSaveDir(defaultSaveDir);
       setConnectionsInput(String(defaultConnections));
+      if (initialUrl) {
+        setUrl(initialUrl);
+      }
       setError(null);
     }
-  }, [open, defaultSaveDir, defaultConnections]);
+  }, [open, initialUrl, defaultSaveDir, defaultConnections]);
 
   async function handleBrowseFolder() {
     try {
@@ -93,9 +99,11 @@ export function AddDownloadModal({
         filename: filename.trim() || undefined,
         saveDir: saveDir.trim() || undefined,
         connections: parsedConnections.value,
+        sha256Expected: sha256.trim() || undefined,
       });
       setUrl("");
       setFilename("");
+      setSha256("");
       onClose();
     } catch (err) {
       setError(formatError(err));
@@ -184,6 +192,20 @@ export function AddDownloadModal({
                 className="tabular h-8 text-xs"
               />
             </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="dl-sha256" className="text-xs text-muted-foreground">
+              SHA-256 Checksum (optional)
+            </Label>
+            <Input
+              id="dl-sha256"
+              type="text"
+              placeholder="64-character hex digest to verify on completion"
+              value={sha256}
+              onChange={(e) => setSha256(e.target.value)}
+              className="h-8 font-mono text-xs"
+            />
           </div>
 
           {error && <p className="text-xs text-destructive">{error}</p>}

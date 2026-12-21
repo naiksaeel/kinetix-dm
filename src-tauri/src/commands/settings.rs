@@ -38,6 +38,7 @@ pub async fn update_settings(
         .global_limiter
         .set_rate(sanitized.global_speed_limit_bps);
     state.set_minimize_to_tray(sanitized.minimize_to_tray);
+    state.set_clipboard_watch(sanitized.clipboard_watch);
     promote_queued_downloads(Some(app), Arc::clone(state.inner())).await;
     Ok(sanitized)
 }

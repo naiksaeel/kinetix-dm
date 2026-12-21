@@ -47,7 +47,10 @@ src-tauri/src/
 │   └── sqlite.rs        # SQLite WAL persistence for downloads, segments, settings & startup recovery
 ├── engine/
 │   ├── mod.rs           # probe_url, build_segments, work-stealing TransferProgress, ConnectionQueue, PositionalFile, If-Range resume, 150ms ticker
+│   ├── checksum.rs      # SHA-256 normalization, streaming file hashing, and pre-finalize verification
 │   └── limiter.rs       # Global & per-download debt-based async token-bucket rate limiter
+├── clipboard/
+│   └── mod.rs           # Optional Windows clipboard URL watcher emitting clipboard://url-detected
 ├── queue/
 │   ├── mod.rs
 │   └── scheduler.rs     # QueueScheduler enforcing max_concurrent_downloads with FIFO promotion
@@ -88,3 +91,4 @@ src-tauri/src/
 
 ### Events (`listen`)
 - `download://progress` — Emits a single `DownloadTask` (`serde` camelCase) snapshot on status transitions (start, pause, complete, error) and every ~150 ms during active transfers (`tauriApi.onDownloadProgress`).
+- `clipboard://url-detected` — Emits a detected downloadable `http(s)` URL string when `clipboard_watch` is enabled (`tauriApi.onClipboardUrl`).

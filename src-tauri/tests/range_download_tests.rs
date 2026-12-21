@@ -1101,3 +1101,77 @@ async fn work_stealing_splits_slow_segment_and_reconstructs_exact_payload() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() {
+    let payload: Vec<u8> = b"KinetixDM-SHA256-payload".to_vec();
+    let temp_dir = make_temp_dir("sha256_it");
+    let ref_path = temp_dir.join("ref.bin");
+    std::fs::write(&ref_path, &payload).unwrap();
+    let expected_hash =
+        kinetixdm_lib::engine::checksum::compute_file_sha256(&ref_path).unwrap();
+    let _ = std::fs::remove_file(&ref_path);
+
+    let server_state = Arc::new(RwLock::new(MockServerState::new(payload.clone())));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    // 1. Matching checksum finalizes cleanly and persists sha256_expected.
+    let ok_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/verified.bin"),
+            filename: Some("verified.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: Some(expected_hash.to_ascii_uppercase()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ok_done = wait_for_task(&state, &ok_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(ok_done.status, DownloadStatus::Completed, "err={:?}", ok_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("verified.bin")).await.unwrap(), payload);
+
+    let persisted = db.load_tasks_and_recover().unwrap();
+    let saved = persisted.iter().find(|t| t.id == ok_task.id).unwrap();
+    assert_eq!(saved.sha256_expected.as_deref(), Some(expected_hash.as_str()));
+
+    // 2. Mismatched checksum fails without finalizing the final file.
+    let bad_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/bad.bin"),
+            filename: Some("bad.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: Some("0".repeat(64)),
+        },
+    )
+    .await
+    .unwrap();
+
+    let bad_done = wait_for_task(&state, &bad_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(bad_done.status, DownloadStatus::Error);
+    assert!(
+        bad_done.error_message.as_deref().unwrap_or("").contains("SHA-256 mismatch"),
+        "err={:?}",
+        bad_done.error_message
+    );
+    assert!(!temp_dir.join("bad.bin").exists());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -30,6 +30,8 @@ export function App() {
     tasks,
     settings,
     completedQueue,
+    clipboardUrl,
+    clearClipboardUrl,
     actionError,
     dismissError,
     shiftCompleted,
@@ -69,15 +71,23 @@ export function App() {
   const canPauseSelected = selectedTask?.status === DOWNLOAD_STATUS.DOWNLOADING;
   const canResumeSelected =
     selectedTask !== null && RESUMABLE_STATUSES.has(selectedTask.status);
+  const hasOtherModalOpen =
+    showSettingsModal || pendingRemoveTask !== null || completedQueue.length > 0;
+  const isAddModalOpen = showAddModal || (clipboardUrl !== null && !hasOtherModalOpen);
+
+  function closeAddModal() {
+    setShowAddModal(false);
+    clearClipboardUrl();
+  }
 
   useWorkbenchShortcuts({
     selectedTask,
-    showAddModal,
+    showAddModal: isAddModalOpen,
     showSettingsModal,
     pendingRemoveTask,
     hasCompletedModal: completedQueue.length > 0,
     onOpenAddModal: () => setShowAddModal(true),
-    onCloseAddModal: () => setShowAddModal(false),
+    onCloseAddModal: closeAddModal,
     onCloseSettingsModal: () => setShowSettingsModal(false),
     onCloseRemoveModal: () => setPendingRemoveId(null),
     onCloseCompletedModal: shiftCompleted,
@@ -156,10 +166,11 @@ export function App() {
       />
 
       <AddDownloadModal
-        open={showAddModal}
+        open={isAddModalOpen}
+        initialUrl={clipboardUrl}
         defaultConnections={settings.defaultConnections}
         defaultSaveDir={settings.defaultSaveDir}
-        onClose={() => setShowAddModal(false)}
+        onClose={closeAddModal}
         onSubmit={handleAddDownload}
       />
 

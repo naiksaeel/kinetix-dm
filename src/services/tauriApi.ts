@@ -83,4 +83,11 @@ export const tauriApi = {
       handler(event.payload);
     });
   },
+
+  async onClipboardUrl(handler: (url: string) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string>("clipboard://url-detected", (event) => {
+      handler(event.payload);
+    });
+  },
 };
