@@ -1013,8 +1013,9 @@ async fn execute_transfer(
 
     drop(shared_file);
     if let Some(expected_hash) = task.sha256_expected.as_deref() {
-        match verify_file_sha256(&part_path, expected_hash).await {
+        match verify_file_sha256(&part_path, expected_hash, Some(cancel_rx.clone())).await {
             Ok(()) => {}
+            Err(ChecksumError::Cancelled) => return Ok(TransferOutcome::Cancelled),
             Err(err @ ChecksumError::Mismatch { .. }) => {
                 // Remove corrupted .part so retrying re-downloads cleanly instead of
                 // re-hashing the same bad bytes forever.
