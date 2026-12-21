@@ -38,6 +38,28 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `probe_url`'s `206` fallback parses `Content-Range` via `s.split('/').nth(1)` instead of reusing `parse_content_range_header`, which rejects `bytes */total` and handles whitespace cleanly.
   - When a server returns a valid shorter subrange (e.g., `bytes 100-149/500` for a segment ending at `199`), `exceeds_segment_boundary` currently caps writes at `seg.end_byte + 1` rather than the response's advertised `end + 1`.
 
+- `[TODO]` **Rate limiter: lowered cap bypasses in-flight sleep & cancelled wait retains debt (`src-tauri/src/engine/limiter.rs`)**
+  - In `acquire_rate_limit`, waking on `global_changed` returns `true` immediately even when `set_rate` *lowered* the cap, allowing the single in-flight chunk to skip the rest of its wait (the next chunk uses the new slower rate).
+  - Returning `false` on cancel/abort leaves the cancelled chunk's reserved bytes as debt in `global_limiter`, which can briefly stall other active downloads when the global cap is very low (e.g., `10 KB/s`).
+  - `acquire_rate_limit` subscribes to `global.subscribe_changes()` after `global.reserve(bytes)`; subscribing before `reserve` avoids missing a concurrent `set_rate` update in that window.
+
+- `[TODO]` **Work-stealing: derive `max_segments_for_task` from `requested_connections` (`src-tauri/src/engine/mod.rs`)**
+  - `max_segments_for_task(task.segments.len())` doubles the *current* segment count rather than the user's initial `requested_connections`, so repeated pause/resume cycles after splits can expand the cap (`2 -> 4 -> 8 -> 16 -> 32`) up to `MAX_DYNAMIC_SEGMENTS`.
+
+- `[TODO]` **Tray & clipboard background polish (`src-tauri/src/clipboard/mod.rs`, `src-tauri/src/tray/mod.rs`, `src-tauri/src/lib.rs`)**
+  - When minimized to low-RAM tray mode (WebView2 destroyed), `clipboard://url-detected` emits to zero windows and is silently dropped; consider queuing it for the next open or offering an optional auto-open setting.
+  - `platform::read_clipboard_text` runs on the Tokio worker thread instead of `spawn_blocking` and caps reads by `MAX_UTF16_UNITS` without checking `GlobalSize(handle)`.
+  - Tray **Exit** calls `app.exit(0)` immediately without pausing/flushing active workers' latest `.part` progress to SQLite (up to 1.5 s since the last checkpoint).
+  - `recreate_main_window` silently discards `WebviewWindowBuilder::from_config`/`.build()` errors instead of logging them, and `toggle_main_window` hides/destroys a visible-but-unfocused window on first tray click instead of bringing it to front.
+  - `spawn_clipboard_watcher` never clears `last_emitted` when non-download text is copied, so copying URL A → cancelling → copying plain text → copying URL A again suppresses re-detection.
+
+- `[TODO]` **Add verification status feedback & expose `Pause All` / `Resume All` in UI (`src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`)**
+  - On multi-GB downloads with `sha256_expected`, the UI shows `100%` / `Downloading` at `0 B/s` while `verify_file_sha256` hashes `.part` on disk; consider showing a `Verifying` indicator.
+  - `pause_all_downloads` and `resume_all_downloads` are currently only wired to the tray menu; optionally expose them as IPC commands / toolbar actions.
+
+- `[TODO]` **Update stale atomic-progress comment & test name after work-stealing refactor (`src-tauri/src/engine/mod.rs`)**
+  - The ticker comment (`reading lock-free atomics`) and test name `transfer_progress_atomics_sync_to_task_accurately` predate the switch to mutex-coordinated `SegmentCoord` work-stealing.
+
 ---
 
 ## 2. Frontend UX & Polish
@@ -60,5 +82,5 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 3. Documentation Sync
 
-- `[TODO]` **Document `requested_connections` column in `docs/ARCHITECTURE.md` (`docs/ARCHITECTURE.md`)**
-  - Add `requested_connections` to the `downloads` table schema list in Section 4 to match `src-tauri/src/db/sqlite.rs`.
+- `[DONE]` **Document `requested_connections` column in `docs/ARCHITECTURE.md` (`docs/ARCHITECTURE.md`)**
+  - Added `requested_connections` to the `downloads` schema list in Section 4 (matching `src-tauri/src/db/sqlite.rs`) and removed the already-implemented `clipboard/` entry from the planned expansion block.

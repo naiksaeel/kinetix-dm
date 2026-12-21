@@ -1,7 +1,9 @@
 use crate::db::Database;
+use crate::engine::limiter::TokenBucketLimiter;
+use crate::queue::QueueScheduler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
@@ -70,6 +72,10 @@ pub struct DownloadTask {
     pub connections: usize,
     #[serde(default)]
     pub requested_connections: Option<usize>,
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub sha256_expected: Option<String>,
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub etag: Option<String>,
@@ -86,10 +92,7 @@ pub struct AddDownloadRequest {
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub connections: Option<usize>,
-    // Reserved for Phase 4 per-download rate limiting & SHA-256 verification.
-    #[allow(dead_code)]
     pub speed_limit_bps: Option<u64>,
-    #[allow(dead_code)]
     pub sha256_expected: Option<String>,
 }
 
@@ -132,11 +135,16 @@ pub struct AppState {
     pub tasks: RwLock<Vec<DownloadTask>>,
     pub settings: RwLock<AppSettings>,
     pub cancel_tokens: RwLock<HashMap<String, ActiveTaskControl>>,
+    pub queue: QueueScheduler,
+    pub global_limiter: Arc<TokenBucketLimiter>,
     pub client: reqwest::Client,
     pub db: Arc<Database>,
     next_id: AtomicU64,
     next_run_id: AtomicU64,
     latest_run_ids: std::sync::Mutex<HashMap<String, u64>>,
+    minimize_to_tray: AtomicBool,
+    clipboard_watch: AtomicBool,
+    exiting: AtomicBool,
 }
 
 impl AppState {
@@ -153,15 +161,24 @@ impl AppState {
         let db = Arc::new(
             Database::open_in_memory().expect("failed to initialize in-memory SQLite database"),
         );
+        let default_settings = AppSettings::default();
+        let initial_limit = default_settings.global_speed_limit_bps;
+        let initial_minimize_to_tray = default_settings.minimize_to_tray;
+        let initial_clipboard_watch = default_settings.clipboard_watch;
         Self {
             tasks: RwLock::new(Vec::new()),
-            settings: RwLock::new(AppSettings::default()),
+            settings: RwLock::new(default_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
+            queue: QueueScheduler::new(),
+            global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(1),
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
+            minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            clipboard_watch: AtomicBool::new(initial_clipboard_watch),
+            exiting: AtomicBool::new(false),
         }
     }
 
@@ -169,15 +186,23 @@ impl AppState {
         let recovered_tasks = db.load_tasks_and_recover()?;
         let loaded_settings = db.load_settings()?.unwrap_or_default();
         let initial_seq = (recovered_tasks.len() as u64).saturating_add(1);
+        let initial_limit = loaded_settings.global_speed_limit_bps;
+        let initial_minimize_to_tray = loaded_settings.minimize_to_tray;
+        let initial_clipboard_watch = loaded_settings.clipboard_watch;
         Ok(Self {
             tasks: RwLock::new(recovered_tasks),
             settings: RwLock::new(loaded_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
+            queue: QueueScheduler::new(),
+            global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,
             next_id: AtomicU64::new(initial_seq),
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
+            minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            clipboard_watch: AtomicBool::new(initial_clipboard_watch),
+            exiting: AtomicBool::new(false),
         })
     }
 
@@ -210,6 +235,30 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         runs.remove(id);
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::Acquire)
+    }
+
+    pub fn set_minimize_to_tray(&self, enabled: bool) {
+        self.minimize_to_tray.store(enabled, Ordering::Release);
+    }
+
+    pub fn should_watch_clipboard(&self) -> bool {
+        self.clipboard_watch.load(Ordering::Acquire)
+    }
+
+    pub fn set_clipboard_watch(&self, enabled: bool) {
+        self.clipboard_watch.store(enabled, Ordering::Release);
+    }
+
+    pub fn request_exit(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 
     pub fn next_task_id(&self) -> String {

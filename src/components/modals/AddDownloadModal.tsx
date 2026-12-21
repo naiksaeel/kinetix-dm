@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +17,7 @@ import { CONNECTIONS_BOUNDS, parseBoundedInteger } from "@/utils/settingsForm";
 
 interface AddDownloadModalProps {
   open: boolean;
+  initialUrl?: string | null;
   defaultConnections: number;
   defaultSaveDir: string;
   onClose: () => void;
@@ -25,6 +26,7 @@ interface AddDownloadModalProps {
 
 export function AddDownloadModal({
   open,
+  initialUrl,
   defaultConnections,
   defaultSaveDir,
   onClose,
@@ -33,19 +35,39 @@ export function AddDownloadModal({
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
+  const [sha256, setSha256] = useState("");
   const [connectionsInput, setConnectionsInput] = useState(() =>
     String(defaultConnections),
   );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
-      setSaveDir(defaultSaveDir);
-      setConnectionsInput(String(defaultConnections));
-      setError(null);
+    const isOpening = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!isOpening) {
+      return;
     }
-  }, [open, defaultSaveDir, defaultConnections]);
+    setUrl(initialUrl ?? "");
+    setFilename("");
+    setSha256("");
+    setSaveDir(defaultSaveDir);
+    setConnectionsInput(String(defaultConnections));
+    setError(null);
+  }, [open, initialUrl, defaultSaveDir, defaultConnections]);
+
+  function resetFormFields() {
+    setUrl("");
+    setFilename("");
+    setSha256("");
+    setError(null);
+  }
+
+  function handleClose() {
+    resetFormFields();
+    onClose();
+  }
 
   async function handleBrowseFolder() {
     try {
@@ -93,10 +115,9 @@ export function AddDownloadModal({
         filename: filename.trim() || undefined,
         saveDir: saveDir.trim() || undefined,
         connections: parsedConnections.value,
+        sha256Expected: sha256.trim() || undefined,
       });
-      setUrl("");
-      setFilename("");
-      onClose();
+      handleClose();
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -105,7 +126,7 @@ export function AddDownloadModal({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && handleClose()}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="text-sm font-semibold">Add New Download</DialogTitle>
@@ -186,10 +207,24 @@ export function AddDownloadModal({
             </div>
           </div>
 
+          <div className="space-y-1.5">
+            <Label htmlFor="dl-sha256" className="text-xs text-muted-foreground">
+              SHA-256 Checksum (optional)
+            </Label>
+            <Input
+              id="dl-sha256"
+              type="text"
+              placeholder="64-character hex digest to verify on completion"
+              value={sha256}
+              onChange={(e) => setSha256(e.target.value)}
+              className="h-8 font-mono text-xs"
+            />
+          </div>
+
           {error && <p className="text-xs text-destructive">{error}</p>}
 
           <DialogFooter className="pt-1">
-            <Button type="button" size="sm" variant="outline" onClick={onClose}>
+            <Button type="button" size="sm" variant="outline" onClick={handleClose}>
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={submitting}>

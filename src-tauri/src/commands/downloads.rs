@@ -4,9 +4,10 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+use crate::engine::checksum::normalize_sha256;
 use crate::engine::{
-    build_segments, part_file_path, probe_url, sanitize_filename, spawn_download_task,
-    split_filename_stem_ext,
+    build_segments, emit_task, enqueue_download_task, part_file_path, probe_url,
+    sanitize_filename, split_filename_stem_ext,
 };
 use crate::models::{AddDownloadRequest, AppState, DownloadStatus, DownloadTask, FileCategory};
 
@@ -77,6 +78,7 @@ pub async fn create_and_enqueue_download(
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http:// and https:// URLs are supported".to_string());
     }
+    let sha256_expected = normalize_sha256(request.sha256_expected.as_deref())?;
 
     let settings = state.settings.read().await.clone();
     let save_dir = request
@@ -123,6 +125,8 @@ pub async fn create_and_enqueue_download(
             supports_ranges: probe.supports_ranges,
             connections,
             requested_connections: Some(requested_conns),
+            speed_limit_bps: request.speed_limit_bps.filter(|&bps| bps > 0),
+            sha256_expected,
             segments,
             etag: probe.etag,
             last_modified: probe.last_modified,
@@ -135,7 +139,7 @@ pub async fn create_and_enqueue_download(
     };
 
     state.db.upsert_task_async(task.clone()).await?;
-    spawn_download_task(app, state, id, run_id).await;
+    enqueue_download_task(app, state, id, run_id).await;
     Ok(task)
 }
 
@@ -148,20 +152,112 @@ pub async fn add_download(
     create_and_enqueue_download(Some(app), Arc::clone(state.inner()), request).await
 }
 
-pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
-    let tokens = state.cancel_tokens.read().await;
-    if let Some(control) = tokens.get(id) {
-        let _ = control.cancel_tx.send(true);
+pub async fn pause_download_with_app(
+    app: Option<AppHandle>,
+    state: &Arc<AppState>,
+    id: &str,
+) -> Result<(), String> {
+    let had_active_token = {
+        let tokens = state.cancel_tokens.read().await;
+        if let Some(control) = tokens.get(id) {
+            let _ = control.cancel_tx.send(true);
+            true
+        } else {
+            false
+        }
+    };
+
+    if had_active_token {
+        return Ok(());
     }
+
+    let paused_snapshot = {
+        let mut tasks = state.tasks.write().await;
+        if let Some(task) = tasks
+            .iter_mut()
+            .find(|t| t.id == id && t.status == DownloadStatus::Queued)
+        {
+            state.queue.remove_pending(id);
+            state.clear_run_id(id);
+            task.status = DownloadStatus::Paused;
+            task.speed_bps = 0.0;
+            task.eta_seconds = None;
+            for seg in &mut task.segments {
+                if seg.status != DownloadStatus::Completed {
+                    seg.status = DownloadStatus::Paused;
+                }
+            }
+            Some(task.clone())
+        } else {
+            None
+        }
+    };
+
+    // Guard against a concurrent promotion that inserted a token right before clear_run_id.
+    {
+        let tokens = state.cancel_tokens.read().await;
+        if let Some(control) = tokens.get(id) {
+            let _ = control.cancel_tx.send(true);
+        }
+    }
+
+    if let Some(task) = paused_snapshot {
+        let _ = state.db.update_task_if_exists_async(task.clone()).await;
+        emit_task(app.as_ref(), &task);
+    }
+
     Ok(())
+}
+
+pub async fn pause_download_by_id(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    pause_download_with_app(None, state, id).await
 }
 
 #[tauri::command]
 pub async fn pause_download(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    pause_download_by_id(state.inner(), &id).await
+    pause_download_with_app(Some(app), state.inner(), &id).await
+}
+
+pub async fn pause_all_downloads(app: Option<AppHandle>, state: Arc<AppState>) -> usize {
+    let ids: Vec<String> = {
+        let tasks = state.tasks.read().await;
+        tasks
+            .iter()
+            .filter(|t| matches!(t.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    for id in &ids {
+        let _ = pause_download_with_app(app.clone(), &state, id).await;
+    }
+    ids.len()
+}
+
+pub async fn resume_all_downloads(app: Option<AppHandle>, state: Arc<AppState>) -> usize {
+    // Resume oldest-first because `tasks` stores newest downloads at index 0.
+    let ids: Vec<String> = {
+        let tasks = state.tasks.read().await;
+        tasks
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    let mut resumed = 0usize;
+    for id in ids {
+        if resume_download_by_id(app.clone(), Arc::clone(&state), id)
+            .await
+            .unwrap_or(false)
+        {
+            resumed += 1;
+        }
+    }
+    resumed
 }
 
 fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> Option<DownloadTask> {
@@ -200,7 +296,7 @@ pub async fn resume_download_by_id(
             return Ok(false);
         }
         let _ = state.db.update_task_if_exists_async(task).await;
-        spawn_download_task(app, state, id, run_id).await;
+        enqueue_download_task(app, state, id, run_id).await;
         return Ok(true);
     }
     Ok(false)
@@ -257,6 +353,7 @@ pub async fn remove_download_by_id(
     };
 
     state.clear_run_id(id);
+    state.queue.remove_pending(id);
 
     let removed = {
         let mut tasks = state.tasks.write().await;
@@ -401,6 +498,8 @@ mod tests {
             supports_ranges: true,
             connections: 8,
             requested_connections: Some(8),
+            speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -430,6 +529,8 @@ mod tests {
             supports_ranges: true,
             connections: 8,
             requested_connections: Some(8),
+            speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -459,6 +560,8 @@ mod tests {
             supports_ranges: true,
             connections: 4,
             requested_connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -489,6 +592,53 @@ mod tests {
                 PathBuf::from("Downloads").join("archive.zip.part"),
                 PathBuf::from("Downloads").join("archive.zip"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_all_pauses_queued_and_ignores_completed_tasks() {
+        let state = std::sync::Arc::new(crate::models::AppState::new());
+        {
+            let mut tasks = state.tasks.write().await;
+            let make = |id: &str, status: DownloadStatus| DownloadTask {
+                id: id.to_string(),
+                url: "https://example.com/file.bin".to_string(),
+                filename: format!("{id}.bin"),
+                save_dir: "Downloads".to_string(),
+                category: FileCategory::Compressed,
+                total_bytes: Some(1024),
+                downloaded_bytes: 0,
+                speed_bps: 0.0,
+                eta_seconds: None,
+                status,
+                supports_ranges: true,
+                connections: 1,
+                requested_connections: Some(1),
+                speed_limit_bps: None,
+                sha256_expected: None,
+                segments: vec![],
+                etag: None,
+                last_modified: None,
+                error_message: None,
+                created_at: "0".to_string(),
+            };
+            tasks.push(make("dl-queued", DownloadStatus::Queued));
+            tasks.push(make("dl-done", DownloadStatus::Completed));
+        }
+        state.queue.enqueue("dl-queued".to_string(), state.claim_run_id("dl-queued"));
+
+        let paused_count = super::pause_all_downloads(None, std::sync::Arc::clone(&state)).await;
+        assert_eq!(paused_count, 1);
+        assert_eq!(state.queue.pending_count(), 0);
+
+        let tasks = state.tasks.read().await;
+        assert_eq!(
+            tasks.iter().find(|t| t.id == "dl-queued").unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.id == "dl-done").unwrap().status,
+            DownloadStatus::Completed
         );
     }
 }

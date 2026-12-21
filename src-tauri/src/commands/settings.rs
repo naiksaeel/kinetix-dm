@@ -1,6 +1,7 @@
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
 
+use crate::engine::promote_queued_downloads;
 use crate::models::{AppSettings, AppState};
 
 #[tauri::command]
@@ -23,13 +24,22 @@ pub fn sanitize_settings(mut settings: AppSettings) -> Result<AppSettings, Strin
 
 #[tauri::command]
 pub async fn update_settings(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let sanitized = sanitize_settings(settings)?;
     state.db.save_settings_async(sanitized.clone()).await?;
-    let mut current = state.settings.write().await;
-    *current = sanitized.clone();
+    {
+        let mut current = state.settings.write().await;
+        *current = sanitized.clone();
+    }
+    state
+        .global_limiter
+        .set_rate(sanitized.global_speed_limit_bps);
+    state.set_minimize_to_tray(sanitized.minimize_to_tray);
+    state.set_clipboard_watch(sanitized.clipboard_watch);
+    promote_queued_downloads(Some(app), Arc::clone(state.inner())).await;
     Ok(sanitized)
 }
 

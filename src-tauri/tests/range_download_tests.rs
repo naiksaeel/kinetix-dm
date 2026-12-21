@@ -29,6 +29,7 @@ struct MockServerState {
     content_disposition: Option<String>,
     chunk_size: usize,
     chunk_delay: Option<Duration>,
+    slow_range_delay: Option<(usize, usize, Duration)>,
     rate_limit_429_remaining: AtomicUsize,
     requests: std::sync::Mutex<Vec<LoggedRequest>>,
 }
@@ -43,6 +44,7 @@ impl MockServerState {
             content_disposition: None,
             chunk_size: 32 * 1024,
             chunk_delay: None,
+            slow_range_delay: None,
             rate_limit_429_remaining: AtomicUsize::new(0),
             requests: std::sync::Mutex::new(Vec::new()),
         }
@@ -116,6 +118,7 @@ async fn handle_connection(
         content_disposition,
         chunk_size,
         chunk_delay,
+        slow_range_delay,
         send_429,
     ) = {
         let guard = server_state.read().await;
@@ -143,6 +146,7 @@ async fn handle_connection(
             guard.content_disposition.clone(),
             guard.chunk_size.max(1024),
             guard.chunk_delay,
+            guard.slow_range_delay,
             hit_429,
         )
     };
@@ -200,12 +204,17 @@ async fn handle_connection(
                 if start < total && start <= end {
                     let clamped_end = end.min(total - 1);
                     let slice = &payload[start..=clamped_end];
+                    let effective_delay = slow_range_delay
+                        .and_then(|(slow_start, slow_end, d)| {
+                            (start >= slow_start && start < slow_end).then_some(d)
+                        })
+                        .or(chunk_delay);
                     let header = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
                         slice.len()
                     );
                     stream.write_all(header.as_bytes()).await?;
-                    write_chunked(&mut stream, slice, chunk_size, chunk_delay).await?;
+                    write_chunked(&mut stream, slice, chunk_size, effective_delay).await?;
                     return Ok(());
                 }
             }
@@ -835,6 +844,357 @@ async fn rapid_pause_then_resume_does_not_overwrite_with_stale_paused_status() {
     let saved = persisted.iter().find(|t| t.id == created.id).unwrap();
     assert_eq!(saved.status, DownloadStatus::Completed);
     assert_eq!(saved.downloaded_bytes as usize, payload.len());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_enforces_max_concurrent_and_promotes_pending_automatically() {
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 23 + 11) % 251) as u8).collect();
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    mock.chunk_delay = Some(Duration::from_millis(60));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("queue_max_concurrent");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+    {
+        let mut settings = state.settings.write().await;
+        settings.max_concurrent_downloads = 1;
+    }
+
+    let make_req = |name: &str| AddDownloadRequest {
+        url: format!("http://{addr}/{name}"),
+        filename: Some(name.to_string()),
+        save_dir: Some(temp_dir.to_string_lossy().to_string()),
+        connections: Some(1),
+        speed_limit_bps: None,
+        sha256_expected: None,
+    };
+
+    let q1 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q1.bin"))
+        .await
+        .unwrap();
+    let q2 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q2.bin"))
+        .await
+        .unwrap();
+    let q3 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q3.bin"))
+        .await
+        .unwrap();
+
+    let _ = wait_for_task(&state, &q1.id, Duration::from_secs(5), |t| {
+        t.status == DownloadStatus::Downloading
+    })
+    .await;
+
+    assert_eq!(state.queue.active_count(), 1);
+    assert_eq!(state.queue.pending_count(), 2);
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Queued);
+        assert_eq!(tasks.iter().find(|t| t.id == q3.id).unwrap().status, DownloadStatus::Queued);
+    }
+
+    // Pausing a queued (non-active) download removes it from the queue immediately.
+    pause_download_by_id(&state, &q2.id).await.unwrap();
+    assert_eq!(state.queue.pending_count(), 1);
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Paused);
+    }
+
+    // Remove chunk delay so q1 completes and q3 auto-promotes to completion.
+    server_state.write().await.chunk_delay = None;
+
+    let q1_done = wait_for_task(&state, &q1.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let q3_done = wait_for_task(&state, &q3.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+
+    assert_eq!(q1_done.status, DownloadStatus::Completed, "err={:?}", q1_done.error_message);
+    assert_eq!(q3_done.status, DownloadStatus::Completed, "err={:?}", q3_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("q1.bin")).await.unwrap(), payload);
+    assert_eq!(tokio::fs::read(temp_dir.join("q3.bin")).await.unwrap(), payload);
+
+    // Paused q2 must not have auto-started when slots freed up.
+    {
+        let tasks = state.tasks.read().await;
+        assert_eq!(tasks.iter().find(|t| t.id == q2.id).unwrap().status, DownloadStatus::Paused);
+    }
+    assert_eq!(state.queue.active_count(), 0);
+    assert_eq!(state.queue.pending_count(), 0);
+
+    // Resuming q2 now completes cleanly as well.
+    assert!(resume_download_by_id(None, Arc::clone(&state), q2.id.clone()).await.unwrap());
+    let q2_done = wait_for_task(&state, &q2.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(q2_done.status, DownloadStatus::Completed, "err={:?}", q2_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("q2.bin")).await.unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limiter_enforces_global_and_per_download_caps_and_persists_limit() {
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("rate_limiter_caps");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    // 1. Global cap at 256 KiB/s across 4 segments should take ~1.0 s for 256 KiB.
+    state.global_limiter.set_rate(Some(256 * 1024));
+    let global_start = std::time::Instant::now();
+    let global_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/global.bin"),
+            filename: Some("global.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let global_done = wait_for_task(&state, &global_task.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let global_elapsed = global_start.elapsed();
+    assert_eq!(
+        global_done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        global_done.error_message
+    );
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("global.bin")).await.unwrap(),
+        payload
+    );
+    assert!(
+        global_elapsed >= Duration::from_millis(850) && global_elapsed <= Duration::from_millis(2500),
+        "expected ~1s under 256 KiB/s global cap, got {:?}",
+        global_elapsed
+    );
+
+    // 2. Per-download cap tighter than global cap should bind and persist in SQLite.
+    state.global_limiter.set_rate(Some(1024 * 1024));
+    let per_dl_start = std::time::Instant::now();
+    let per_dl_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/per_dl.bin"),
+            filename: Some("per_dl.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: Some(256 * 1024),
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let per_dl_done = wait_for_task(&state, &per_dl_task.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let per_dl_elapsed = per_dl_start.elapsed();
+    assert_eq!(
+        per_dl_done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        per_dl_done.error_message
+    );
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("per_dl.bin")).await.unwrap(),
+        payload
+    );
+    assert!(
+        per_dl_elapsed >= Duration::from_millis(850) && per_dl_elapsed <= Duration::from_millis(2500),
+        "expected ~1s under 256 KiB/s per-download cap, got {:?}",
+        per_dl_elapsed
+    );
+
+    let persisted = db.load_tasks_and_recover().unwrap();
+    let saved = persisted.iter().find(|t| t.id == per_dl_task.id).unwrap();
+    assert_eq!(saved.speed_limit_bps, Some(256 * 1024));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_stealing_splits_slow_segment_and_reconstructs_exact_payload() {
+    let payload: Vec<u8> = build_pattern_bytes(1024 * 1024, 17);
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    // Only throttle requests starting inside the beginning of segment 1 [512 KiB, 700 KiB).
+    // Segment 0 finishes immediately and steals the fast tail of segment 1.
+    mock.slow_range_delay = Some((512 * 1024, 700 * 1024, Duration::from_millis(25)));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("work_stealing");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    let created = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/steal.bin"),
+            filename: Some("steal.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let completed = wait_for_task(&state, &created.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert!(
+        completed.segments.len() >= 3,
+        "expected work-stealing to split slow segment, got {} segments",
+        completed.segments.len()
+    );
+
+    // Segments must remain disjoint and cover [0, payload.len() - 1] with zero gaps.
+    let mut sorted = completed.segments.clone();
+    sorted.sort_by_key(|s| s.start_byte);
+    assert_eq!(sorted[0].start_byte, 0);
+    for pair in sorted.windows(2) {
+        assert_eq!(pair[0].end_byte + 1, pair[1].start_byte);
+    }
+    assert_eq!(sorted.last().unwrap().end_byte as usize, payload.len() - 1);
+
+    assert_eq!(
+        tokio::fs::read(temp_dir.join("steal.bin")).await.unwrap(),
+        payload
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() {
+    let payload: Vec<u8> = b"KinetixDM-SHA256-payload".to_vec();
+    let temp_dir = make_temp_dir("sha256_it");
+    let ref_path = temp_dir.join("ref.bin");
+    std::fs::write(&ref_path, &payload).unwrap();
+    let expected_hash =
+        kinetixdm_lib::engine::checksum::compute_file_sha256(&ref_path).unwrap();
+    let _ = std::fs::remove_file(&ref_path);
+
+    let server_state = Arc::new(RwLock::new(MockServerState::new(payload.clone())));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    // 1. Matching checksum finalizes cleanly and persists sha256_expected.
+    let ok_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/verified.bin"),
+            filename: Some("verified.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: Some(expected_hash.to_ascii_uppercase()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ok_done = wait_for_task(&state, &ok_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(ok_done.status, DownloadStatus::Completed, "err={:?}", ok_done.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("verified.bin")).await.unwrap(), payload);
+
+    let persisted = db.load_tasks_and_recover().unwrap();
+    let saved = persisted.iter().find(|t| t.id == ok_task.id).unwrap();
+    assert_eq!(saved.sha256_expected.as_deref(), Some(expected_hash.as_str()));
+
+    // 2. Mismatched checksum fails without finalizing the final file.
+    let bad_task = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/bad.bin"),
+            filename: Some("bad.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            speed_limit_bps: None,
+            sha256_expected: Some("0".repeat(64)),
+        },
+    )
+    .await
+    .unwrap();
+
+    let bad_done = wait_for_task(&state, &bad_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(bad_done.status, DownloadStatus::Error);
+    assert_eq!(bad_done.downloaded_bytes, 0);
+    assert!(
+        bad_done
+            .segments
+            .iter()
+            .all(|s| s.downloaded_bytes == 0 && s.status != DownloadStatus::Completed),
+        "expected segments reset after checksum mismatch"
+    );
+    assert!(
+        bad_done.error_message.as_deref().unwrap_or("").contains("SHA-256 mismatch"),
+        "err={:?}",
+        bad_done.error_message
+    );
+    assert!(!temp_dir.join("bad.bin").exists());
+    assert!(!temp_dir.join("bad.bin.part").exists());
+
+    // After correcting the expected hash, resuming must re-download from byte 0 and succeed.
+    {
+        let mut tasks = state.tasks.write().await;
+        let t = tasks.iter_mut().find(|t| t.id == bad_task.id).unwrap();
+        t.sha256_expected = Some(expected_hash.clone());
+    }
+    assert!(resume_download_by_id(None, Arc::clone(&state), bad_task.id.clone()).await.unwrap());
+    let retried = wait_for_task(&state, &bad_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(retried.status, DownloadStatus::Completed, "err={:?}", retried.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("bad.bin")).await.unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

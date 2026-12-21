@@ -124,3 +124,19 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Avoid stale `RemoveDownloadModal` snapshot deleting a freshly completed file (`src/App.tsx`, `src/components/modals/RemoveDownloadModal.tsx`)**
   - Replaced `pendingRemoveTask` state in `src/App.tsx` with `pendingRemoveId` and derived the live `pendingRemoveTask` via `useMemo` from `tasks`, clearing `pendingRemoveId` on close or successful removal.
   - Updated `RemoveDownloadModal.tsx` to use `DOWNLOAD_STATUS.COMPLETED` and named booleans/labels, and replaced the `[task]`-keyed `deleteFile` effect with a `(taskId, isCompleted)`-scoped `deleteFileChoice` so progress ticks preserve the user's toggle while transitioning to `completed` immediately resets `deleteFile` to `false` and updates the label to `downloaded file`.
+
+---
+
+## 5. Phase 4 Follow-up Issues
+
+- `[DONE]` **SHA-256 mismatch leaves download permanently un-retryable (`src-tauri/src/engine/checksum.rs`, `src-tauri/src/engine/mod.rs`)**
+  - Added typed `ChecksumError` (`Mismatch` / `Failed`), `TransferOutcome::ChecksumMismatch`, and `RunOutcome::ChecksumFailed`. On mismatch, `execute_transfer` deletes the corrupted `.part` file and `apply_run_outcome` calls `reset_task_progress` while marking status `Error` with the mismatch message so retrying re-downloads cleanly from byte `0` (transient I/O errors preserve `.part`). Extended `apply_run_outcome_maps_completed_paused_and_failed_explicitly` and `sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize` to cover full reset + retry.
+
+- `[DONE]` **SHA-256 verification blocks pause/removal shutdown on large files (`src-tauri/src/engine/checksum.rs`, `src-tauri/src/engine/mod.rs`)**
+  - Added `ChecksumError::Cancelled` and `compute_file_sha256_cancellable`, passing an `AtomicBool` checked on every 128 KiB read iteration. `verify_file_sha256` now accepts `cancel_rx`, signals the flag on cancellation, awaits the blocking reader so the `.part` file handle closes cleanly, and returns `TransferOutcome::Cancelled` in `execute_transfer` without deleting `.part` or finalizing.
+
+- `[DONE]` **Clipboard URL events overwrite in-progress `AddDownloadModal` input and linger after Cancel (`src/App.tsx`, `src/components/modals/AddDownloadModal.tsx`)**
+  - Passed `initialUrl={showAddModal ? null : clipboardUrl}` from `App.tsx`, gated `AddDownloadModal`'s initialization effect on the `open: false -> true` transition via `wasOpenRef` so incoming clipboard URLs never overwrite an open form, and added `resetFormFields` / `handleClose` to clear `url`, `filename`, `sha256`, and `error` on Cancel, close, or submit.
+
+- `[DONE]` **Missing `cancel_rx` / `is_current_run` re-check after `verify_file_sha256` before `finalize_part_file` (`src-tauri/src/engine/mod.rs`)**
+  - Re-checked `if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id)` immediately after `verify_file_sha256` succeeds so cancelled or removed runs return `TransferOutcome::Cancelled` without renaming `.part`.
