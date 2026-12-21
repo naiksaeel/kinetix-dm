@@ -1,10 +1,28 @@
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 const HASH_BUFFER_SIZE: usize = 128 * 1024;
 const SHA256_HEX_LEN: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecksumError {
+    Mismatch { expected: String, actual: String },
+    Failed(String),
+}
+
+impl fmt::Display for ChecksumError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mismatch { expected, actual } => {
+                write!(f, "SHA-256 mismatch: expected {expected}, got {actual}")
+            }
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
 
 /// Validates and lowercases an optional expected SHA-256 hex digest.
 /// Empty or whitespace-only inputs normalize to `Ok(None)`.
@@ -40,18 +58,18 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub async fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let expected = normalize_sha256(Some(expected_hex))?
-        .ok_or_else(|| "Expected SHA-256 cannot be empty".to_string())?;
+pub async fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), ChecksumError> {
+    let expected = normalize_sha256(Some(expected_hex))
+        .map_err(ChecksumError::Failed)?
+        .ok_or_else(|| ChecksumError::Failed("Expected SHA-256 cannot be empty".to_string()))?;
     let target = path.to_path_buf();
     let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&target))
         .await
-        .map_err(|e| format!("SHA-256 verification task panicked: {e}"))??;
+        .map_err(|e| ChecksumError::Failed(format!("SHA-256 verification task panicked: {e}")))?
+        .map_err(ChecksumError::Failed)?;
 
     if actual != expected {
-        return Err(format!(
-            "SHA-256 mismatch: expected {expected}, got {actual}"
-        ));
+        return Err(ChecksumError::Mismatch { expected, actual });
     }
     Ok(())
 }
@@ -92,7 +110,8 @@ mod tests {
 
         let wrong = "0".repeat(64);
         let err = verify_file_sha256(&path, &wrong).await.unwrap_err();
-        assert!(err.contains("SHA-256 mismatch"), "err={err}");
+        assert!(matches!(err, super::ChecksumError::Mismatch { .. }));
+        assert!(err.to_string().contains("SHA-256 mismatch"), "err={err}");
 
         let _ = std::fs::remove_file(&path);
     }

@@ -124,3 +124,17 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 - `[DONE]` **Avoid stale `RemoveDownloadModal` snapshot deleting a freshly completed file (`src/App.tsx`, `src/components/modals/RemoveDownloadModal.tsx`)**
   - Replaced `pendingRemoveTask` state in `src/App.tsx` with `pendingRemoveId` and derived the live `pendingRemoveTask` via `useMemo` from `tasks`, clearing `pendingRemoveId` on close or successful removal.
   - Updated `RemoveDownloadModal.tsx` to use `DOWNLOAD_STATUS.COMPLETED` and named booleans/labels, and replaced the `[task]`-keyed `deleteFile` effect with a `(taskId, isCompleted)`-scoped `deleteFileChoice` so progress ticks preserve the user's toggle while transitioning to `completed` immediately resets `deleteFile` to `false` and updates the label to `downloaded file`.
+
+---
+
+## 5. Phase 4 Follow-up Issues
+
+- `[DONE]` **SHA-256 mismatch leaves download permanently un-retryable (`src-tauri/src/engine/checksum.rs`, `src-tauri/src/engine/mod.rs`)**
+  - Added typed `ChecksumError` (`Mismatch` / `Failed`), `TransferOutcome::ChecksumMismatch`, and `RunOutcome::ChecksumFailed`. On mismatch, `execute_transfer` deletes the corrupted `.part` file and `apply_run_outcome` calls `reset_task_progress` while marking status `Error` with the mismatch message so retrying re-downloads cleanly from byte `0` (transient I/O errors preserve `.part`). Extended `apply_run_outcome_maps_completed_paused_and_failed_explicitly` and `sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize` to cover full reset + retry.
+
+- `[TODO]` **SHA-256 verification blocks pause/removal shutdown on large files (`src-tauri/src/engine/checksum.rs`, `src-tauri/src/engine/mod.rs`)**
+  - `verify_file_sha256` hashes `.part` in `tokio::task::spawn_blocking` without checking a cancel flag inside its 128 KiB read loop. On multi-GB files, pausing or removing during hashing can stall past `wait_for_task_shutdown`'s 5-second timeout and race with `remove_download_by_id`.
+
+- `[TODO]` **Clipboard URL events overwrite in-progress `AddDownloadModal` input and linger after Cancel (`src/App.tsx`, `src/components/modals/AddDownloadModal.tsx`)**
+  - `hasOtherModalOpen` in `App.tsx` omits `showAddModal`, so copying a downloadable URL while the modal is already open updates `initialUrl` and overwrites the URL the user is currently typing.
+  - `AddDownloadModal.tsx` only clears `url` and `sha256` on submit, not on Cancel/close, so a cancelled clipboard-prefilled URL or pasted checksum stays populated the next time the modal opens.

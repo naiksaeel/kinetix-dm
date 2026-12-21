@@ -38,6 +38,18 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `probe_url`'s `206` fallback parses `Content-Range` via `s.split('/').nth(1)` instead of reusing `parse_content_range_header`, which rejects `bytes */total` and handles whitespace cleanly.
   - When a server returns a valid shorter subrange (e.g., `bytes 100-149/500` for a segment ending at `199`), `exceeds_segment_boundary` currently caps writes at `seg.end_byte + 1` rather than the response's advertised `end + 1`.
 
+- `[TODO]` **Rate limiter: lowered cap bypasses in-flight sleep & cancelled wait retains debt (`src-tauri/src/engine/limiter.rs`)**
+  - In `acquire_rate_limit`, waking on `global_changed` returns `true` immediately even when `set_rate` *lowered* the cap, allowing the single in-flight chunk to skip the rest of its wait (the next chunk uses the new slower rate).
+  - Returning `false` on cancel/abort leaves the cancelled chunk's reserved bytes as debt in `global_limiter`, which can briefly stall other active downloads when the global cap is very low (e.g., `10 KB/s`).
+
+- `[TODO]` **Work-stealing: derive `max_segments_for_task` from `requested_connections` (`src-tauri/src/engine/mod.rs`)**
+  - `max_segments_for_task(task.segments.len())` doubles the *current* segment count rather than the user's initial `requested_connections`, so repeated pause/resume cycles after splits can expand the cap (`2 -> 4 -> 8 -> 16 -> 32`) up to `MAX_DYNAMIC_SEGMENTS`.
+
+- `[TODO]` **Tray & clipboard background polish (`src-tauri/src/clipboard/mod.rs`, `src-tauri/src/tray/mod.rs`, `src-tauri/src/lib.rs`)**
+  - When minimized to low-RAM tray mode (WebView2 destroyed), `clipboard://url-detected` emits to zero windows and is silently dropped; consider queuing it for the next open or offering an optional auto-open setting.
+  - `platform::read_clipboard_text` runs on the Tokio worker thread instead of `spawn_blocking` and caps reads by `MAX_UTF16_UNITS` without checking `GlobalSize(handle)`.
+  - Tray **Exit** calls `app.exit(0)` immediately without pausing/flushing active workers' latest `.part` progress to SQLite (up to 1.5 s since the last checkpoint).
+
 ---
 
 ## 2. Frontend UX & Polish

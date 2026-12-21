@@ -1166,12 +1166,35 @@ async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() 
     })
     .await;
     assert_eq!(bad_done.status, DownloadStatus::Error);
+    assert_eq!(bad_done.downloaded_bytes, 0);
+    assert!(
+        bad_done
+            .segments
+            .iter()
+            .all(|s| s.downloaded_bytes == 0 && s.status != DownloadStatus::Completed),
+        "expected segments reset after checksum mismatch"
+    );
     assert!(
         bad_done.error_message.as_deref().unwrap_or("").contains("SHA-256 mismatch"),
         "err={:?}",
         bad_done.error_message
     );
     assert!(!temp_dir.join("bad.bin").exists());
+    assert!(!temp_dir.join("bad.bin.part").exists());
+
+    // After correcting the expected hash, resuming must re-download from byte 0 and succeed.
+    {
+        let mut tasks = state.tasks.write().await;
+        let t = tasks.iter_mut().find(|t| t.id == bad_task.id).unwrap();
+        t.sha256_expected = Some(expected_hash.clone());
+    }
+    assert!(resume_download_by_id(None, Arc::clone(&state), bad_task.id.clone()).await.unwrap());
+    let retried = wait_for_task(&state, &bad_task.id, Duration::from_secs(5), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(retried.status, DownloadStatus::Completed, "err={:?}", retried.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("bad.bin")).await.unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

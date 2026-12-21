@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
 use tokio::sync::watch;
 
-use crate::engine::checksum::verify_file_sha256;
+use crate::engine::checksum::{verify_file_sha256, ChecksumError};
 use crate::engine::limiter::{acquire_rate_limit, TokenBucketLimiter};
 use crate::models::{
     ActiveTaskControl, AppState, DownloadStatus, DownloadTask, SegmentProgress,
@@ -313,12 +313,14 @@ enum TransferOutcome {
     Finished(String),
     Cancelled,
     ResourceChanged,
+    ChecksumMismatch(String),
 }
 
 enum RunOutcome {
     Completed(String),
     Paused,
     Failed(String),
+    ChecksumFailed(String),
 }
 
 fn apply_run_outcome(task: &mut DownloadTask, outcome: RunOutcome) {
@@ -345,6 +347,11 @@ fn apply_run_outcome(task: &mut DownloadTask, outcome: RunOutcome) {
                     seg.status = DownloadStatus::Error;
                 }
             }
+        }
+        RunOutcome::ChecksumFailed(err) => {
+            reset_task_progress(task);
+            task.status = DownloadStatus::Error;
+            task.error_message = Some(err);
         }
     }
 }
@@ -516,6 +523,9 @@ async fn run_download_with_control(
                 break RunOutcome::Failed(
                     "Remote file changed during transfer; please retry".to_string(),
                 );
+            }
+            Ok(TransferOutcome::ChecksumMismatch(msg)) => {
+                break RunOutcome::ChecksumFailed(msg);
             }
             Err(err) => break RunOutcome::Failed(err),
         }
@@ -1003,7 +1013,16 @@ async fn execute_transfer(
 
     drop(shared_file);
     if let Some(expected_hash) = task.sha256_expected.as_deref() {
-        verify_file_sha256(&part_path, expected_hash).await?;
+        match verify_file_sha256(&part_path, expected_hash).await {
+            Ok(()) => {}
+            Err(err @ ChecksumError::Mismatch { .. }) => {
+                // Remove corrupted .part so retrying re-downloads cleanly instead of
+                // re-hashing the same bad bytes forever.
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Ok(TransferOutcome::ChecksumMismatch(err.to_string()));
+            }
+            Err(ChecksumError::Failed(msg)) => return Err(msg),
+        }
     }
     let finalized = finalize_part_file(&part_path, &final_path).await?;
     let final_name = finalized
@@ -2362,6 +2381,22 @@ mod tests {
             error_message: None,
             created_at: "0".to_string(),
         };
+
+        let mut checksum_failed = base_task.clone();
+        apply_run_outcome(
+            &mut checksum_failed,
+            RunOutcome::ChecksumFailed("SHA-256 mismatch".to_string()),
+        );
+        assert_eq!(checksum_failed.status, DownloadStatus::Error);
+        assert_eq!(checksum_failed.downloaded_bytes, 0);
+        assert_eq!(
+            checksum_failed.error_message.as_deref(),
+            Some("SHA-256 mismatch")
+        );
+        assert!(checksum_failed
+            .segments
+            .iter()
+            .all(|s| s.downloaded_bytes == 0 && s.status != DownloadStatus::Completed));
 
         let mut completed = base_task.clone();
         apply_run_outcome(&mut completed, RunOutcome::Completed("archive (1).zip".to_string()));
