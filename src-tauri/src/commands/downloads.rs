@@ -219,6 +219,44 @@ pub async fn pause_download(
     pause_download_with_app(Some(app), state.inner(), &id).await
 }
 
+pub async fn pause_all_downloads(app: Option<AppHandle>, state: Arc<AppState>) -> usize {
+    let ids: Vec<String> = {
+        let tasks = state.tasks.read().await;
+        tasks
+            .iter()
+            .filter(|t| matches!(t.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    for id in &ids {
+        let _ = pause_download_with_app(app.clone(), &state, id).await;
+    }
+    ids.len()
+}
+
+pub async fn resume_all_downloads(app: Option<AppHandle>, state: Arc<AppState>) -> usize {
+    // Resume oldest-first because `tasks` stores newest downloads at index 0.
+    let ids: Vec<String> = {
+        let tasks = state.tasks.read().await;
+        tasks
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.status, DownloadStatus::Paused | DownloadStatus::Error))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    let mut resumed = 0usize;
+    for id in ids {
+        if resume_download_by_id(app.clone(), Arc::clone(&state), id)
+            .await
+            .unwrap_or(false)
+        {
+            resumed += 1;
+        }
+    }
+    resumed
+}
+
 fn try_mark_task_for_resume(tasks: &mut [DownloadTask], id: &str) -> Option<DownloadTask> {
     let task = tasks
         .iter_mut()
@@ -548,6 +586,52 @@ mod tests {
                 PathBuf::from("Downloads").join("archive.zip.part"),
                 PathBuf::from("Downloads").join("archive.zip"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_all_pauses_queued_and_ignores_completed_tasks() {
+        let state = std::sync::Arc::new(crate::models::AppState::new());
+        {
+            let mut tasks = state.tasks.write().await;
+            let make = |id: &str, status: DownloadStatus| DownloadTask {
+                id: id.to_string(),
+                url: "https://example.com/file.bin".to_string(),
+                filename: format!("{id}.bin"),
+                save_dir: "Downloads".to_string(),
+                category: FileCategory::Compressed,
+                total_bytes: Some(1024),
+                downloaded_bytes: 0,
+                speed_bps: 0.0,
+                eta_seconds: None,
+                status,
+                supports_ranges: true,
+                connections: 1,
+                requested_connections: Some(1),
+                speed_limit_bps: None,
+                segments: vec![],
+                etag: None,
+                last_modified: None,
+                error_message: None,
+                created_at: "0".to_string(),
+            };
+            tasks.push(make("dl-queued", DownloadStatus::Queued));
+            tasks.push(make("dl-done", DownloadStatus::Completed));
+        }
+        state.queue.enqueue("dl-queued".to_string(), state.claim_run_id("dl-queued"));
+
+        let paused_count = super::pause_all_downloads(None, std::sync::Arc::clone(&state)).await;
+        assert_eq!(paused_count, 1);
+        assert_eq!(state.queue.pending_count(), 0);
+
+        let tasks = state.tasks.read().await;
+        assert_eq!(
+            tasks.iter().find(|t| t.id == "dl-queued").unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.id == "dl-done").unwrap().status,
+            DownloadStatus::Completed
         );
     }
 }

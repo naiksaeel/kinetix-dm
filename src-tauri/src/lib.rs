@@ -3,16 +3,17 @@ pub mod db;
 pub mod engine;
 pub mod models;
 pub mod queue;
+pub mod tray;
 
 use std::sync::Arc;
 
 use db::Database;
 use models::AppState;
-use tauri::Manager;
+use tauri::{Manager, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -35,6 +36,7 @@ pub fn run() {
             };
 
             app.manage(Arc::new(app_state));
+            tray::setup_tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -48,6 +50,21 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::update_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                let prevent = tray::should_prevent_exit(
+                    code,
+                    state.is_exiting(),
+                    state.should_minimize_to_tray(),
+                );
+                if prevent {
+                    api.prevent_exit();
+                }
+            }
+        }
+    });
 }

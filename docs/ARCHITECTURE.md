@@ -16,7 +16,7 @@
 |  - models/   : AppState & Serde DTOs shared with TypeScript   |
 |  - db/       : SQLite (WAL) persistence & startup recovery              |
 |  - queue/    : Concurrency scheduler (FIFO pending queue)       |
-|  - tray/     : (Planned) System tray & clipboard monitor      |
+|  - tray/     : System tray & low-RAM background lifecycle       |
 +-------------------------------+-------------------------------+
                                 |
                     [Disk (.part -> final)] + [SQLite DB (WAL)]
@@ -29,7 +29,7 @@
 3. **Buffered Positional Writes & Coordinated Work-Stealing:** Workers buffer chunks in reusable 128 KiB buffers and write concurrently at exact byte offsets via `PositionalFile` (`FileExt::seek_write` on Windows, `write_all_at` on Unix), coordinating segment bounds/cursors/progress in `TransferProgress` so fast workers can split trailing bytes of slow segments without overlap or gaps (synced by the 150 ms ticker and persisted in SQLite).
 4. **Safe Offset Writes:** Each segment writes to its assigned byte range `[start, end]` in a `.part` file, renaming atomically to a unique final filename only after all segments complete.
 5. **ETag / `If-Range` Safety:** Probes capture `ETag` and `Last-Modified`; ranged resume verifies `.part` existence/length (`is_part_file_valid_for_resume`), re-probes validators, and sends `If-Range` on segment `Range` requests—restarting cleanly from byte `0` if the remote resource changed.
-6. **Tray Idle Memory (Target):** Allow closing/destroying the main WebView window to the system tray while Rust workers and IPC/Native Messaging stay alive (planned Phase 4).
+6. **Tray Idle Memory:** When `minimize_to_tray` is enabled, closing/hiding destroys the main WebView2 window and intercepts `RunEvent::ExitRequested` so Rust workers, SQLite, and the tray icon stay alive with minimal background RAM; showing recreates the window from `tauri.conf.json`.
 
 ## 3. Rust Module Layout (`src-tauri/src/`)
 
@@ -51,6 +51,8 @@ src-tauri/src/
 ├── queue/
 │   ├── mod.rs
 │   └── scheduler.rs     # QueueScheduler enforcing max_concurrent_downloads with FIFO promotion
+├── tray/
+│   └── mod.rs           # Windows system tray (Hide/Show, Pause All, Resume All, Exit) & low-RAM window lifecycle
 └── models/
     └── mod.rs           # AppState & Serde DTOs shared with TypeScript
 ```
@@ -62,8 +64,7 @@ src-tauri/src/
 │   ├── probe.rs         # Split probe helpers (optional refactor)
 │   ├── downloader.rs    # Multi-segment coordinator & work-stealing
 │   └── segment.rs       # Segment worker loop & retry backoff
-└── tray/
-    └── mod.rs           # Windows system tray & clipboard monitor
+└── clipboard/           # Optional clipboard URL watcher
 ```
 
 ## 4. SQLite Data Model (`kinetixdm.db`)

@@ -3,7 +3,7 @@ use crate::engine::limiter::TokenBucketLimiter;
 use crate::queue::QueueScheduler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
@@ -142,6 +142,8 @@ pub struct AppState {
     next_id: AtomicU64,
     next_run_id: AtomicU64,
     latest_run_ids: std::sync::Mutex<HashMap<String, u64>>,
+    minimize_to_tray: AtomicBool,
+    exiting: AtomicBool,
 }
 
 impl AppState {
@@ -160,6 +162,7 @@ impl AppState {
         );
         let default_settings = AppSettings::default();
         let initial_limit = default_settings.global_speed_limit_bps;
+        let initial_minimize_to_tray = default_settings.minimize_to_tray;
         Self {
             tasks: RwLock::new(Vec::new()),
             settings: RwLock::new(default_settings),
@@ -171,6 +174,8 @@ impl AppState {
             next_id: AtomicU64::new(1),
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
+            minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            exiting: AtomicBool::new(false),
         }
     }
 
@@ -179,6 +184,7 @@ impl AppState {
         let loaded_settings = db.load_settings()?.unwrap_or_default();
         let initial_seq = (recovered_tasks.len() as u64).saturating_add(1);
         let initial_limit = loaded_settings.global_speed_limit_bps;
+        let initial_minimize_to_tray = loaded_settings.minimize_to_tray;
         Ok(Self {
             tasks: RwLock::new(recovered_tasks),
             settings: RwLock::new(loaded_settings),
@@ -190,6 +196,8 @@ impl AppState {
             next_id: AtomicU64::new(initial_seq),
             next_run_id: AtomicU64::new(1),
             latest_run_ids: std::sync::Mutex::new(HashMap::new()),
+            minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+            exiting: AtomicBool::new(false),
         })
     }
 
@@ -222,6 +230,22 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         runs.remove(id);
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::Acquire)
+    }
+
+    pub fn set_minimize_to_tray(&self, enabled: bool) {
+        self.minimize_to_tray.store(enabled, Ordering::Release);
+    }
+
+    pub fn request_exit(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 
     pub fn next_task_id(&self) -> String {
