@@ -16,7 +16,6 @@ import { useWorkbenchShortcuts } from "@/hooks/useWorkbenchShortcuts";
 import {
   DOWNLOAD_STATUS,
   type AddDownloadRequest,
-  type DownloadTask,
   type SidebarFilter,
 } from "@/types/download";
 import {
@@ -47,7 +46,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [pendingRemoveTask, setPendingRemoveTask] = useState<DownloadTask | null>(null);
+  const [pendingRemoveId, setPendingRemoveId] = useState<string | null>(null);
 
   const counts = useMemo(() => computeFilterCounts(tasks), [tasks]);
   const filteredTasks = useMemo(
@@ -57,6 +56,13 @@ export function App() {
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedId) ?? null,
     [tasks, selectedId],
+  );
+  const pendingRemoveTask = useMemo(
+    () =>
+      pendingRemoveId !== null
+        ? (tasks.find((t) => t.id === pendingRemoveId) ?? null)
+        : null,
+    [tasks, pendingRemoveId],
   );
   const totalSpeedBps = useMemo(() => computeTotalSpeedBps(tasks), [tasks]);
   const hasSelection = selectedTask !== null;
@@ -73,9 +79,9 @@ export function App() {
     onOpenAddModal: () => setShowAddModal(true),
     onCloseAddModal: () => setShowAddModal(false),
     onCloseSettingsModal: () => setShowSettingsModal(false),
-    onCloseRemoveModal: () => setPendingRemoveTask(null),
+    onCloseRemoveModal: () => setPendingRemoveId(null),
     onCloseCompletedModal: shiftCompleted,
-    onRequestRemove: setPendingRemoveTask,
+    onRequestRemove: (task) => setPendingRemoveId(task.id),
     onPause: (id) => void pauseById(id),
     onResume: (id) => void resumeById(id),
   });
@@ -87,8 +93,13 @@ export function App() {
 
   async function handleRemoveDownload(id: string, deleteFile = false) {
     const removed = await removeById(id, deleteFile);
-    if (removed && selectedId === id) {
+    const shouldClearSelected = removed && selectedId === id;
+    if (shouldClearSelected) {
       setSelectedId(null);
+    }
+    const shouldClearPendingRemove = removed && pendingRemoveId === id;
+    if (shouldClearPendingRemove) {
+      setPendingRemoveId(null);
     }
   }
 
@@ -105,7 +116,7 @@ export function App() {
             onAddClick={() => setShowAddModal(true)}
             onResumeSelected={() => selectedTask && void resumeById(selectedTask.id)}
             onPauseSelected={() => selectedTask && void pauseById(selectedTask.id)}
-            onDeleteSelected={() => selectedTask && setPendingRemoveTask(selectedTask)}
+            onDeleteSelected={() => selectedTask && setPendingRemoveId(selectedTask.id)}
             onSettingsClick={() => setShowSettingsModal(true)}
           />
         }
@@ -166,7 +177,7 @@ export function App() {
 
       <RemoveDownloadModal
         task={pendingRemoveTask}
-        onClose={() => setPendingRemoveTask(null)}
+        onClose={() => setPendingRemoveId(null)}
         onConfirm={handleRemoveDownload}
       />
     </TooltipProvider>
