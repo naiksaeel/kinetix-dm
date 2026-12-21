@@ -14,7 +14,6 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useDownloadsWorkbench } from "@/hooks/useDownloadsWorkbench";
 import { useWorkbenchShortcuts } from "@/hooks/useWorkbenchShortcuts";
 import {
-  DOWNLOAD_STATUS,
   type AddDownloadRequest,
   type SidebarFilter,
 } from "@/types/download";
@@ -23,7 +22,10 @@ import {
   computeTotalSpeedBps,
   filterTasks,
 } from "@/utils/downloadFilters";
-import { RESUMABLE_STATUSES } from "@/utils/keyboardShortcuts";
+import {
+  PAUSABLE_STATUSES,
+  RESUMABLE_STATUSES,
+} from "@/utils/keyboardShortcuts";
 
 export function App() {
   const {
@@ -68,7 +70,8 @@ export function App() {
   );
   const totalSpeedBps = useMemo(() => computeTotalSpeedBps(tasks), [tasks]);
   const hasSelection = selectedTask !== null;
-  const canPauseSelected = selectedTask?.status === DOWNLOAD_STATUS.DOWNLOADING;
+  const canPauseSelected =
+    selectedTask !== null && PAUSABLE_STATUSES.has(selectedTask.status);
   const canResumeSelected =
     selectedTask !== null && RESUMABLE_STATUSES.has(selectedTask.status);
   const hasOtherModalOpen =

@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::engine::host_queue::HostQueueRegistry;
 use crate::engine::limiter::TokenBucketLimiter;
 use crate::queue::QueueScheduler;
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,7 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub cancel_tokens: RwLock<HashMap<String, ActiveTaskControl>>,
     pub queue: QueueScheduler,
+    pub host_queues: HostQueueRegistry,
     pub global_limiter: Arc<TokenBucketLimiter>,
     pub client: reqwest::Client,
     pub db: Arc<Database>,
@@ -170,6 +172,7 @@ impl AppState {
             settings: RwLock::new(default_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
             queue: QueueScheduler::new(),
+            host_queues: HostQueueRegistry::new(),
             global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,
@@ -194,6 +197,7 @@ impl AppState {
             settings: RwLock::new(loaded_settings),
             cancel_tokens: RwLock::new(HashMap::new()),
             queue: QueueScheduler::new(),
+            host_queues: HostQueueRegistry::new(),
             global_limiter: Arc::new(TokenBucketLimiter::new(initial_limit)),
             client: Self::build_client(),
             db,

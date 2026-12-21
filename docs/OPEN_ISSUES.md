@@ -78,6 +78,17 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `listDownloads().then(...)` replaces `tasks` via `setTasks(loaded)` rather than merging with any `download://progress` / `addDownload` updates or filtering `removedIdsRef` if events arrive before initial load resolves.
   - `DownloadCompleteModal.tsx` formats errors inline (`err instanceof Error ? ...`) instead of reusing `formatError`, and `RemoveDownloadModal.tsx` closes even when `removeDownload` fails (leaving the error only in `ErrorBanner`).
 
+- `[TODO]` **Minor UI polish in `DownloadRow`, `CategorySidebar`, `DownloadCompleteModal`, and `StatusBar`**
+  - `DownloadRow.tsx`: truncated filename cell uses `title={task.url}` instead of showing the full filename (URL is already shown in `SegmentInspector`).
+  - `CategorySidebar.tsx` / `downloadFilters.ts`: consider adding `Paused` / `Error` sidebar filters for large download lists.
+  - `DownloadCompleteModal.tsx`: reset `error` when `task?.id` changes directly without closing.
+  - `StatusBar.tsx`: prefer explicit `speedLimitBps !== null && speedLimitBps > 0` check over truthiness.
+
+- `[TODO]` **Guard `formatBytes` against `0 < bytes < 1` and filename edge cases (`src/utils/format.ts`, `src-tauri/src/engine/mod.rs`)**
+  - `formatBytes(0.5)` (and `formatSpeed` for stalling downloads with `0 < speedBps < 1`) computes unit index `-1`, returning `"NaN undefined"` / `"NaN undefined/s"`; clamp the computed index with `Math.max(0, ...)`.
+  - `parse_content_disposition_filename` splits on `;` without respecting quotes, truncating filenames containing semicolons (e.g., `filename="a;b.zip"`).
+  - `sanitize_filename` checks Windows reserved device names (`CON`, `NUL`, etc.) against `split_filename_stem_ext` (last dot) instead of the prefix before the first dot (e.g., `CON.tar.gz`).
+
 ---
 
 ## 3. Documentation Sync

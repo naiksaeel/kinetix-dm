@@ -140,3 +140,13 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 - `[DONE]` **Missing `cancel_rx` / `is_current_run` re-check after `verify_file_sha256` before `finalize_part_file` (`src-tauri/src/engine/mod.rs`)**
   - Re-checked `if *cancel_rx.borrow() || !state.is_current_run(&task.id, run_id)` immediately after `verify_file_sha256` succeeds so cancelled or removed runs return `TransferOutcome::Cancelled` without renaming `.part`.
+
+---
+
+## 6. Full-Repo Audit Issues
+
+- `[DONE]` **Queued downloads show `Resume` instead of `Pause` in context menu and toolbar (`src/utils/keyboardShortcuts.ts`, `src/components/downloads/DownloadRow.tsx`, `src/App.tsx`, `tests/keyboardShortcuts.test.ts`)**
+  - Added shared `PAUSABLE_STATUSES` (`DOWNLOADING`, `QUEUED`) and reused it across `resolveWorkbenchShortcut` (`Space`), `App.tsx` (`canPauseSelected`), and `DownloadRow.tsx` (`ContextMenu` shows **Pause** for `Downloading` or `Queued` and enables **Resume** only for `RESUMABLE_STATUSES`). Updated `tests/keyboardShortcuts.test.ts`.
+
+- `[DONE]` **Validate `filename` is a single normal path component in `open_download_folder` / `open_downloaded_file` (`src-tauri/src/commands/downloads.rs`)**
+  - Added `resolve_child_file_path` rejecting empty strings, path separators (`/` or `\`), `..`, and drive prefixes (requiring a single `Component::Normal(_)`) and applied it in both commands (with unit test `resolve_child_file_path_rejects_traversal_and_absolute_paths`).

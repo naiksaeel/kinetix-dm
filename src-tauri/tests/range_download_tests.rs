@@ -1198,3 +1198,84 @@ async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() 
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_downloads_from_same_host_share_budget_and_progress_together() {
+    let payload: Vec<u8> = build_pattern_bytes(512 * 1024, 41);
+    let mut mock = MockServerState::new(payload.clone());
+    mock.chunk_size = 16 * 1024;
+    mock.chunk_delay = Some(Duration::from_millis(25));
+    let server_state = Arc::new(RwLock::new(mock));
+    let addr = start_mock_server(Arc::clone(&server_state)).await;
+
+    let temp_dir = make_temp_dir("same_host_fairness");
+    let db = Arc::new(Database::open_path(&temp_dir.join("state.db")).unwrap());
+    let state = Arc::new(AppState::from_database(Arc::clone(&db)).unwrap());
+
+    // Default max_concurrent_downloads is 3, so both downloads must run concurrently.
+    let first = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/same1.bin"),
+            filename: Some("same1.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Let first download grab permits before second starts against the same host.
+    let _ = wait_for_task(&state, &first.id, Duration::from_secs(5), |t| {
+        t.downloaded_bytes > 0
+    })
+    .await;
+
+    let second = create_and_enqueue_download(
+        None,
+        Arc::clone(&state),
+        AddDownloadRequest {
+            url: format!("http://{addr}/same2.bin"),
+            filename: Some("same2.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            speed_limit_bps: None,
+            sha256_expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Both must make progress concurrently before the first finishes.
+    let _ = wait_for_task(&state, &second.id, Duration::from_secs(5), |t| {
+        t.downloaded_bytes > 0
+    })
+    .await;
+    {
+        let tasks = state.tasks.read().await;
+        let t1 = tasks.iter().find(|t| t.id == first.id).unwrap();
+        let t2 = tasks.iter().find(|t| t.id == second.id).unwrap();
+        assert_eq!(t1.status, DownloadStatus::Downloading);
+        assert_eq!(t2.status, DownloadStatus::Downloading);
+        assert!(t1.downloaded_bytes > 0 && t2.downloaded_bytes > 0);
+    }
+
+    server_state.write().await.chunk_delay = None;
+    let d1 = wait_for_task(&state, &first.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    let d2 = wait_for_task(&state, &second.id, Duration::from_secs(10), |t| {
+        matches!(t.status, DownloadStatus::Completed | DownloadStatus::Error)
+    })
+    .await;
+    assert_eq!(d1.status, DownloadStatus::Completed, "err={:?}", d1.error_message);
+    assert_eq!(d2.status, DownloadStatus::Completed, "err={:?}", d2.error_message);
+    assert_eq!(tokio::fs::read(temp_dir.join("same1.bin")).await.unwrap(), payload);
+    assert_eq!(tokio::fs::read(temp_dir.join("same2.bin")).await.unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

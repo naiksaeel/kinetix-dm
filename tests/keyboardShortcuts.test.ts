@@ -124,12 +124,12 @@ describe("resolveWorkbenchShortcut", () => {
       ),
       null,
     );
-    assert.equal(
+    assert.deepEqual(
       resolveWorkbenchShortcut(
         space,
         makeContext({ selectedStatus: DOWNLOAD_STATUS.QUEUED }),
       ),
-      null,
+      { type: WORKBENCH_SHORTCUT_ACTION.PAUSE_SELECTED },
     );
   });
 
