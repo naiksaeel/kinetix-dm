@@ -85,13 +85,6 @@ body {
   cursor: pointer;
 }
 
-.truncate {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .actions {
   display: flex;
   flex-direction: column;

@@ -2,41 +2,82 @@ const NATIVE_HOST_NAME = "com.kinetixdm.host";
 const MENU_DOWNLOAD_LINK = "kinetixdm-download-link";
 const MENU_BATCH_LINKS = "kinetixdm-batch-links";
 const STORAGE_KEY_INTERCEPT = "interceptEnabled";
-const STORAGE_KEY_IGNORED_HOSTS = "ignoredHosts";
 const STORAGE_KEY_LAST_ERROR = "lastError";
+const STORAGE_KEY_APP_ONLINE = "appOnline";
 const MAX_BATCH_LINKS = 500;
+const BYPASS_URL_TTL_MS = 15_000;
 
-function extractHost(rawUrl) {
-  if (!isHttpUrl(rawUrl)) return null;
-  try {
-    return new URL(rawUrl).hostname.toLowerCase();
-  } catch {
-    return null;
+let cacheHydrated = false;
+let cachedInterceptEnabled = true;
+let cachedAppOnline = true;
+const handledDownloadIds = new Set();
+const bypassUrls = new Map();
+
+function markUrlBypassed(url) {
+  if (!url) return;
+  bypassUrls.set(url, Date.now() + BYPASS_URL_TTL_MS);
+}
+
+function consumeBypassedUrl(url) {
+  if (!url) return false;
+  const expiresAt = bypassUrls.get(url);
+  if (!expiresAt) return false;
+  bypassUrls.delete(url);
+  return Date.now() <= expiresAt;
+}
+
+function cleanupBypassUrls() {
+  const now = Date.now();
+  for (const [url, expiresAt] of bypassUrls.entries()) {
+    if (now > expiresAt) bypassUrls.delete(url);
   }
 }
 
-async function getIgnoredHosts() {
-  const stored = await chrome.storage.sync.get({ [STORAGE_KEY_IGNORED_HOSTS]: [] });
-  return Array.isArray(stored[STORAGE_KEY_IGNORED_HOSTS])
-    ? stored[STORAGE_KEY_IGNORED_HOSTS].map((h) => String(h).toLowerCase())
-    : [];
+async function hydrateCache() {
+  const [syncData, localData] = await Promise.all([
+    chrome.storage.sync.get({
+      [STORAGE_KEY_INTERCEPT]: true,
+    }),
+    chrome.storage.local.get({ [STORAGE_KEY_APP_ONLINE]: true }),
+  ]);
+  cachedInterceptEnabled = Boolean(syncData[STORAGE_KEY_INTERCEPT]);
+  cachedAppOnline = Boolean(localData[STORAGE_KEY_APP_ONLINE]);
+  cacheHydrated = true;
 }
 
-function isHostIgnored(host, ignoredHosts) {
-  if (!host || !Array.isArray(ignoredHosts) || ignoredHosts.length === 0) return false;
-  const normalized = host.toLowerCase();
-  return ignoredHosts.some(
-    (entry) => normalized === entry || normalized.endsWith(`.${entry}`),
-  );
+async function refreshAppOnline() {
+  const ping = await sendToNativeHost({ type: "ping" });
+  const online = Boolean(ping && ping.ok);
+  cachedAppOnline = online;
+  await chrome.storage.local.set({ [STORAGE_KEY_APP_ONLINE]: online });
+  return { online, ping };
 }
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "sync" && STORAGE_KEY_INTERCEPT in changes) {
+    cachedInterceptEnabled = Boolean(changes[STORAGE_KEY_INTERCEPT].newValue);
+  } else if (areaName === "local" && STORAGE_KEY_APP_ONLINE in changes) {
+    cachedAppOnline = Boolean(changes[STORAGE_KEY_APP_ONLINE].newValue);
+  }
+});
+
+void hydrateCache().then(() => refreshAppOnline());
 
 async function recordBridgeStatus(response) {
   if (response && response.ok) {
+    cachedAppOnline = true;
+    await chrome.storage.local.set({ [STORAGE_KEY_APP_ONLINE]: true });
     await chrome.storage.local.remove(STORAGE_KEY_LAST_ERROR);
     await chrome.action.setBadgeText({ text: "" });
     return;
   }
   const msg = (response && response.error) || "Failed to hand off download to KinetixDM";
+  const looksOffline =
+    /not running|could not connect|native host|specified native messaging host/i.test(msg);
+  if (looksOffline) {
+    cachedAppOnline = false;
+    await chrome.storage.local.set({ [STORAGE_KEY_APP_ONLINE]: false });
+  }
   await chrome.storage.local.set({ [STORAGE_KEY_LAST_ERROR]: msg });
   await chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
   await chrome.action.setBadgeText({ text: "!" });
@@ -237,22 +278,46 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-chrome.downloads.onCreated.addListener(async (item) => {
-  const interceptEnabled = await getInterceptEnabled();
-  if (!interceptEnabled) return;
-  if (item.state && item.state !== "in_progress") return;
+function shouldInterceptNow(item) {
+  if (!cacheHydrated || !cachedInterceptEnabled || !cachedAppOnline) return false;
+  if (item.state && item.state !== "in_progress") return false;
+  const targetUrl = item.finalUrl || item.url;
+  return isHttpUrl(targetUrl);
+}
 
+function cancelBrowserDownloadImmediately(id) {
+  try {
+    chrome.downloads.cancel(id, () => {
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id }, () => {
+        void chrome.runtime.lastError;
+      });
+    });
+  } catch {
+    // Download may already be gone.
+  }
+}
+
+async function fallbackToBrowserDownload(targetUrl) {
+  markUrlBypassed(targetUrl);
+  try {
+    await chrome.downloads.download({ url: targetUrl, conflictAction: "uniquify" });
+  } catch {
+    bypassUrls.delete(targetUrl);
+  }
+}
+
+async function processInterceptedDownload(item, alreadyCancelled) {
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
 
-  const ignoredHosts = await getIgnoredHosts();
-  const candidates = [
-    extractHost(targetUrl),
-    extractHost(item.url),
-    extractHost(item.referrer),
-  ];
-  if (candidates.some((host) => isHostIgnored(host, ignoredHosts))) {
-    return;
+  if (!alreadyCancelled) {
+    const interceptEnabled = await getInterceptEnabled();
+    cachedInterceptEnabled = interceptEnabled;
+    if (!interceptEnabled) return;
+    const { online } = await refreshAppOnline();
+    if (!online) return;
+    cancelBrowserDownloadImmediately(item.id);
   }
 
   const response = await handoffSingleDownload({
@@ -262,14 +327,50 @@ chrome.downloads.onCreated.addListener(async (item) => {
     referrer: item.referrer,
   });
 
-  if (response && response.ok) {
-    try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-    } catch {
-      // Download may have already finished before cancel arrived.
-    }
+  if (!response || !response.ok) {
+    // KinetixDM went offline or rejected the handoff — restore normal browser download.
+    await fallbackToBrowserDownload(targetUrl);
   }
+}
+
+function handleDownloadStart(item) {
+  cleanupBypassUrls();
+  if (!item || handledDownloadIds.has(item.id)) return;
+  const targetUrl = item.finalUrl || item.url;
+  if (!isHttpUrl(targetUrl)) return;
+  if (consumeBypassedUrl(targetUrl) || consumeBypassedUrl(item.url)) return;
+
+  if (cacheHydrated && cachedInterceptEnabled && !cachedAppOnline) {
+    // Extension is active but app was offline — allow browser download and probe in background.
+    void refreshAppOnline();
+    return;
+  }
+
+  const interceptSync = shouldInterceptNow(item);
+  if (interceptSync) {
+    handledDownloadIds.add(item.id);
+    // Cancel synchronously before any awaits so Chrome/Edge does not open Save As dialog.
+    cancelBrowserDownloadImmediately(item.id);
+    void processInterceptedDownload(item, true).finally(() => {
+      handledDownloadIds.delete(item.id);
+    });
+    return;
+  }
+
+  if (!cacheHydrated) {
+    handledDownloadIds.add(item.id);
+    void hydrateCache()
+      .then(() => processInterceptedDownload(item, false))
+      .finally(() => {
+        handledDownloadIds.delete(item.id);
+      });
+  }
+}
+
+chrome.downloads.onCreated.addListener(handleDownloadStart);
+
+chrome.downloads.onDeterminingFilename.addListener((item) => {
+  handleDownloadStart(item);
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -280,20 +381,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message.action) {
       case "get_state": {
-        const [interceptEnabled, ignoredHosts, ping, storedErr, tabs] = await Promise.all([
+        const [interceptEnabled, appStatus, storedErr] = await Promise.all([
           getInterceptEnabled(),
-          getIgnoredHosts(),
-          sendToNativeHost({ type: "ping" }),
+          refreshAppOnline(),
           chrome.storage.local.get(STORAGE_KEY_LAST_ERROR),
-          chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
-        const activeHost = tabs && tabs[0] ? extractHost(tabs[0].url) : null;
-        const connected = Boolean(ping && ping.ok);
+        cachedInterceptEnabled = interceptEnabled;
+        const connected = appStatus.online;
+        const ping = appStatus.ping;
         sendResponse({
           extensionId: chrome.runtime.id,
           interceptEnabled,
-          activeHost,
-          activeHostIgnored: isHostIgnored(activeHost, ignoredHosts),
           connected,
           error: !connected
             ? (ping && ping.error) || "Native host unavailable"
@@ -303,35 +401,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       case "set_intercept": {
         const nextValue = Boolean(message.enabled);
+        cachedInterceptEnabled = nextValue;
         await chrome.storage.sync.set({ [STORAGE_KEY_INTERCEPT]: nextValue });
         sendResponse({ ok: true, interceptEnabled: nextValue });
         break;
       }
-      case "set_host_ignored": {
-        const host = typeof message.host === "string" ? message.host.trim().toLowerCase() : "";
-        if (!host) {
-          sendResponse({ ok: false, error: "Invalid site hostname." });
-          break;
-        }
-        const current = await getIgnoredHosts();
-        const nextSet = new Set(current);
-        if (message.ignored) {
-          nextSet.add(host);
-        } else {
-          nextSet.delete(host);
-          for (const existing of Array.from(nextSet)) {
-            if (host.endsWith(`.${existing}`)) {
-              nextSet.delete(existing);
-            }
-          }
-        }
-        const updated = Array.from(nextSet);
-        await chrome.storage.sync.set({ [STORAGE_KEY_IGNORED_HOSTS]: updated });
-        sendResponse({
-          ok: true,
-          ignoredHosts: updated,
-          activeHostIgnored: isHostIgnored(host, updated),
+      case "intercept_link": {
+        const targetUrl = message.url;
+        const response = await handoffSingleDownload({
+          url: targetUrl,
+          filename: message.filename,
+          referrer: message.referrer,
         });
+        if (!response || !response.ok) {
+          await fallbackToBrowserDownload(targetUrl);
+        }
+        sendResponse(response);
         break;
       }
       case "send_page_links": {

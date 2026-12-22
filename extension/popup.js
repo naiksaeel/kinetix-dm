@@ -1,15 +1,10 @@
 const statusBadge = document.getElementById("status-badge");
 const interceptToggle = document.getElementById("intercept-toggle");
-const ignoreSiteRow = document.getElementById("ignore-site-row");
-const ignoreSiteToggle = document.getElementById("ignore-site-toggle");
-const activeHostEl = document.getElementById("active-host");
 const btnSendAll = document.getElementById("btn-send-all");
 const btnSendSelected = document.getElementById("btn-send-selected");
 const extIdEl = document.getElementById("ext-id");
 const btnCopyId = document.getElementById("btn-copy-id");
 const messageEl = document.getElementById("message");
-
-let currentActiveHost = null;
 
 function showMessage(text, isError = false) {
   messageEl.hidden = !text;
@@ -33,15 +28,6 @@ async function refreshState() {
   const state = await sendAction({ action: "get_state" });
   extIdEl.textContent = state.extensionId || chrome.runtime.id;
   interceptToggle.checked = Boolean(state.interceptEnabled);
-  currentActiveHost = state.activeHost || null;
-
-  if (currentActiveHost) {
-    ignoreSiteRow.hidden = false;
-    activeHostEl.textContent = currentActiveHost;
-    ignoreSiteToggle.checked = Boolean(state.activeHostIgnored);
-  } else {
-    ignoreSiteRow.hidden = true;
-  }
 
   if (state.connected) {
     statusBadge.textContent = "Connected";
@@ -59,24 +45,6 @@ async function refreshState() {
 
 interceptToggle.addEventListener("change", async () => {
   await sendAction({ action: "set_intercept", enabled: interceptToggle.checked });
-});
-
-ignoreSiteToggle.addEventListener("change", async () => {
-  if (!currentActiveHost) return;
-  const res = await sendAction({
-    action: "set_host_ignored",
-    host: currentActiveHost,
-    ignored: ignoreSiteToggle.checked,
-  });
-  if (res.ok) {
-    showMessage(
-      ignoreSiteToggle.checked
-        ? `Skipping downloads from ${currentActiveHost}.`
-        : `Re-enabled interception for ${currentActiveHost}.`,
-    );
-  } else {
-    showMessage(res.error || "Could not update site list.", true);
-  }
 });
 
 btnSendAll.addEventListener("click", async () => {
