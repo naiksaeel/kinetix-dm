@@ -159,6 +159,50 @@ fn is_cloudflare_challenge(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
 }
 
+fn collect_error_chain(err: &dyn std::error::Error) -> Vec<String> {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts
+}
+
+fn format_error_with_hint(prefix: &str, chain: &[String]) -> String {
+    let detail = chain.join(": ");
+    let lower = detail.to_ascii_lowercase();
+    let is_closed_abruptly = lower.contains("connection closed")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("forcibly closed")
+        || lower.contains("incomplete message");
+    if is_closed_abruptly {
+        return format!(
+            "{prefix}: {detail} (the server closed the connection without responding — it may be temporarily unavailable, rate-limiting, or blocking this network/IP)"
+        );
+    }
+    format!("{prefix}: {detail}")
+}
+
+fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
+    format_error_with_hint(prefix, &collect_error_chain(err))
+}
+
+fn is_transient_probe_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_builder() {
+        return false;
+    }
+    let detail = collect_error_chain(err).join(": ").to_ascii_lowercase();
+    detail.contains("connection closed")
+        || detail.contains("connection reset")
+        || detail.contains("incomplete message")
+        || detail.contains("unexpected eof")
+}
+
 fn format_probe_http_error(resp: &reqwest::Response) -> String {
     let status = resp.status();
     if status == reqwest::StatusCode::FORBIDDEN && is_cloudflare_challenge(resp.headers()) {
@@ -264,13 +308,27 @@ pub async fn probe_url_with_headers(
         }
     }
 
-    let mut resp = client
+    let first_get = client
         .get(url)
         .headers(extra_headers.clone())
         .header(RANGE, "bytes=0-0")
         .send()
-        .await
-        .map_err(|e| format!("Failed to reach URL: {e}"))?;
+        .await;
+
+    let mut resp = match first_get {
+        Ok(r) => r,
+        Err(err) if is_transient_probe_error(&err) => {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            client
+                .get(url)
+                .headers(extra_headers.clone())
+                .header(RANGE, "bytes=0-0")
+                .send()
+                .await
+                .map_err(|retry_err| format_reqwest_error("Failed to reach URL", &retry_err))?
+        }
+        Err(err) => return Err(format_reqwest_error("Failed to reach URL", &err)),
+    };
 
     let mut used_referer: Option<String> = None;
 
@@ -1473,7 +1531,10 @@ async fn attempt_segment_transfer(
         tokio::select! {
             res = &mut send_fut => {
                 break res.map_err(|e| SegmentAttemptError {
-                    message: format!("Segment {} request failed: {e}", seg.index),
+                    message: format_reqwest_error(
+                        &format!("Segment {} request failed", seg.index),
+                        &e,
+                    ),
                     retryable: supports_ranges || *current_offset == 0,
                     resource_changed: false,
                     status: None,
@@ -2698,6 +2759,32 @@ mod tests {
         assert!(super::is_cloudflare_challenge(&headers));
         headers.insert("cf-mitigated", HeaderValue::from_static("none"));
         assert!(!super::is_cloudflare_challenge(&headers));
+    }
+
+    #[test]
+    fn format_error_with_hint_surfaces_root_cause_and_abrupt_close_guidance() {
+        let closed = super::format_error_with_hint(
+            "Failed to reach URL",
+            &[
+                "error sending request for url (https://fsn1-speed.hetzner.com/1GB.bin)"
+                    .to_string(),
+                "connection closed before message completed".to_string(),
+            ],
+        );
+        assert!(closed.contains("connection closed before message completed"));
+        assert!(closed.contains("server closed the connection without responding"));
+
+        let dns = super::format_error_with_hint(
+            "Failed to reach URL",
+            &[
+                "error sending request".to_string(),
+                "no such host is known".to_string(),
+            ],
+        );
+        assert_eq!(
+            dns,
+            "Failed to reach URL: error sending request: no such host is known"
+        );
     }
 
     #[test]
