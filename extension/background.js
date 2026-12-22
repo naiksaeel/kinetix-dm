@@ -2,7 +2,45 @@ const NATIVE_HOST_NAME = "com.kinetixdm.host";
 const MENU_DOWNLOAD_LINK = "kinetixdm-download-link";
 const MENU_BATCH_LINKS = "kinetixdm-batch-links";
 const STORAGE_KEY_INTERCEPT = "interceptEnabled";
+const STORAGE_KEY_IGNORED_HOSTS = "ignoredHosts";
+const STORAGE_KEY_LAST_ERROR = "lastError";
 const MAX_BATCH_LINKS = 500;
+
+function extractHost(rawUrl) {
+  if (!isHttpUrl(rawUrl)) return null;
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+async function getIgnoredHosts() {
+  const stored = await chrome.storage.sync.get({ [STORAGE_KEY_IGNORED_HOSTS]: [] });
+  return Array.isArray(stored[STORAGE_KEY_IGNORED_HOSTS])
+    ? stored[STORAGE_KEY_IGNORED_HOSTS].map((h) => String(h).toLowerCase())
+    : [];
+}
+
+function isHostIgnored(host, ignoredHosts) {
+  if (!host || !Array.isArray(ignoredHosts) || ignoredHosts.length === 0) return false;
+  const normalized = host.toLowerCase();
+  return ignoredHosts.some(
+    (entry) => normalized === entry || normalized.endsWith(`.${entry}`),
+  );
+}
+
+async function recordBridgeStatus(response) {
+  if (response && response.ok) {
+    await chrome.storage.local.remove(STORAGE_KEY_LAST_ERROR);
+    await chrome.action.setBadgeText({ text: "" });
+    return;
+  }
+  const msg = (response && response.error) || "Failed to hand off download to KinetixDM";
+  await chrome.storage.local.set({ [STORAGE_KEY_LAST_ERROR]: msg });
+  await chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
+  await chrome.action.setBadgeText({ text: "!" });
+}
 
 function isHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
@@ -19,15 +57,23 @@ async function getInterceptEnabled() {
   return Boolean(stored[STORAGE_KEY_INTERCEPT]);
 }
 
-async function buildCookieHeader(url) {
-  if (!isHttpUrl(url)) return undefined;
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    if (!cookies || cookies.length === 0) return undefined;
-    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-  } catch {
-    return undefined;
+async function buildCookieHeader(...urls) {
+  const cookieMap = new Map();
+  for (const url of urls) {
+    if (!isHttpUrl(url)) continue;
+    try {
+      const cookies = await chrome.cookies.getAll({ url });
+      for (const c of cookies || []) {
+        if (c && c.name) cookieMap.set(c.name, c.value);
+      }
+    } catch {
+      // Ignore cookie permission errors for restricted URLs.
+    }
   }
+  if (cookieMap.size === 0) return undefined;
+  return Array.from(cookieMap.entries())
+    .map(([name, value]) => `${name}=${value}`)
+    .join("; ");
 }
 
 function sendToNativeHost(payload) {
@@ -54,12 +100,12 @@ function filenameFromPath(rawPath) {
   return leaf && leaf.trim() ? leaf.trim() : undefined;
 }
 
-async function handoffSingleDownload({ url, filename, referrer }) {
+async function handoffSingleDownload({ url, fallbackUrl, filename, referrer }) {
   if (!isHttpUrl(url)) {
     return { ok: false, error: "Only http(s) URLs can be sent to KinetixDM." };
   }
-  const cookie = await buildCookieHeader(url);
-  return sendToNativeHost({
+  const cookie = await buildCookieHeader(url, fallbackUrl, referrer);
+  const response = await sendToNativeHost({
     type: "add_download",
     url,
     filename: filename || undefined,
@@ -67,6 +113,8 @@ async function handoffSingleDownload({ url, filename, referrer }) {
     userAgent: navigator.userAgent,
     cookie,
   });
+  await recordBridgeStatus(response);
+  return response;
 }
 
 async function collectTabLinks(tabId, selectionOnly) {
@@ -143,7 +191,7 @@ async function sendTabLinks(tabId, pageUrl, selectionOnly) {
   }
   const resolvedPageUrl = extracted.pageUrl || pageUrl;
   const cookie = await buildCookieHeader(resolvedPageUrl);
-  return sendToNativeHost({
+  const response = await sendToNativeHost({
     type: "batch_links",
     pageUrl: resolvedPageUrl,
     referrer: isHttpUrl(resolvedPageUrl) ? resolvedPageUrl : undefined,
@@ -151,6 +199,8 @@ async function sendTabLinks(tabId, pageUrl, selectionOnly) {
     cookie,
     links: extracted.links,
   });
+  await recordBridgeStatus(response);
+  return response;
 }
 
 function registerContextMenus() {
@@ -190,12 +240,24 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 chrome.downloads.onCreated.addListener(async (item) => {
   const interceptEnabled = await getInterceptEnabled();
   if (!interceptEnabled) return;
+  if (item.state && item.state !== "in_progress") return;
 
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
 
+  const ignoredHosts = await getIgnoredHosts();
+  const candidates = [
+    extractHost(targetUrl),
+    extractHost(item.url),
+    extractHost(item.referrer),
+  ];
+  if (candidates.some((host) => isHostIgnored(host, ignoredHosts))) {
+    return;
+  }
+
   const response = await handoffSingleDownload({
     url: targetUrl,
+    fallbackUrl: item.url,
     filename: filenameFromPath(item.filename),
     referrer: item.referrer,
   });
@@ -218,15 +280,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message.action) {
       case "get_state": {
-        const [interceptEnabled, ping] = await Promise.all([
+        const [interceptEnabled, ignoredHosts, ping, storedErr, tabs] = await Promise.all([
           getInterceptEnabled(),
+          getIgnoredHosts(),
           sendToNativeHost({ type: "ping" }),
+          chrome.storage.local.get(STORAGE_KEY_LAST_ERROR),
+          chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
+        const activeHost = tabs && tabs[0] ? extractHost(tabs[0].url) : null;
+        const connected = Boolean(ping && ping.ok);
         sendResponse({
           extensionId: chrome.runtime.id,
           interceptEnabled,
-          connected: Boolean(ping && ping.ok),
-          error: ping && !ping.ok ? ping.error : undefined,
+          activeHost,
+          activeHostIgnored: isHostIgnored(activeHost, ignoredHosts),
+          connected,
+          error: !connected
+            ? (ping && ping.error) || "Native host unavailable"
+            : storedErr[STORAGE_KEY_LAST_ERROR] || undefined,
         });
         break;
       }
@@ -234,6 +305,33 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const nextValue = Boolean(message.enabled);
         await chrome.storage.sync.set({ [STORAGE_KEY_INTERCEPT]: nextValue });
         sendResponse({ ok: true, interceptEnabled: nextValue });
+        break;
+      }
+      case "set_host_ignored": {
+        const host = typeof message.host === "string" ? message.host.trim().toLowerCase() : "";
+        if (!host) {
+          sendResponse({ ok: false, error: "Invalid site hostname." });
+          break;
+        }
+        const current = await getIgnoredHosts();
+        const nextSet = new Set(current);
+        if (message.ignored) {
+          nextSet.add(host);
+        } else {
+          nextSet.delete(host);
+          for (const existing of Array.from(nextSet)) {
+            if (host.endsWith(`.${existing}`)) {
+              nextSet.delete(existing);
+            }
+          }
+        }
+        const updated = Array.from(nextSet);
+        await chrome.storage.sync.set({ [STORAGE_KEY_IGNORED_HOSTS]: updated });
+        sendResponse({
+          ok: true,
+          ignoredHosts: updated,
+          activeHostIgnored: isHostIgnored(host, updated),
+        });
         break;
       }
       case "send_page_links": {

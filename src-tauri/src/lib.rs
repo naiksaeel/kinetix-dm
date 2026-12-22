@@ -78,6 +78,7 @@ pub fn run() {
             commands::browser::get_browser_host_status,
             commands::browser::register_browser_host,
             commands::browser::unregister_browser_host,
+            commands::browser::take_pending_browser_downloads,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

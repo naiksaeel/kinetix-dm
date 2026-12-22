@@ -1,10 +1,12 @@
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
 
-use crate::browser_bridge::protocol::BrowserHostStatus;
+use crate::browser_bridge::protocol::{BrowserDownloadPayload, BrowserHostStatus};
 use crate::browser_bridge::registry::{
     query_browser_host_status, register_native_host, unregister_native_host,
 };
+use crate::models::AppState;
 
 fn resolve_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -38,4 +40,11 @@ pub async fn register_browser_host(
 pub async fn unregister_browser_host(app: AppHandle) -> Result<BrowserHostStatus, String> {
     let dir = resolve_app_data_dir(&app)?;
     unregister_native_host(&dir)
+}
+
+#[tauri::command]
+pub async fn take_pending_browser_downloads(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<BrowserDownloadPayload>, String> {
+    Ok(state.take_pending_browser_downloads())
 }

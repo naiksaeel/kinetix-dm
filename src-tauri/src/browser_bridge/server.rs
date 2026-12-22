@@ -1,19 +1,20 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 use crate::commands::downloads::create_and_enqueue_download;
+use crate::engine::sanitize_request_headers;
 use crate::models::{AddDownloadRequest, AppState};
 use crate::tray;
 
 use super::protocol::{
     bridge_config_path, constant_time_eq, generate_bridge_token, merge_browser_headers,
     read_length_prefixed_json, write_length_prefixed_json, BridgeEndpoint, BridgeEnvelope,
-    BrowserBatchPayload, BrowserLinkItem, BrowserMessage, BrowserResponse, BATCH_LINKS_EVENT,
-    MAX_BATCH_LINKS, MAX_NATIVE_MESSAGE_BYTES,
+    BrowserBatchPayload, BrowserDownloadPayload, BrowserLinkItem, BrowserMessage, BrowserResponse,
+    BATCH_LINKS_EVENT, DOWNLOAD_REQUEST_EVENT, MAX_BATCH_LINKS, MAX_NATIVE_MESSAGE_BYTES,
 };
 
 pub struct BridgeServerGuard {
@@ -164,26 +165,54 @@ async fn dispatch_message(
             user_agent,
             cookie,
             headers,
+            auto_start,
         } => {
-            let request_headers = merge_browser_headers(
+            let parsed = match Url::parse(url.trim()) {
+                Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
+                _ => return BrowserResponse::err("Only http:// and https:// URLs are supported"),
+            };
+            let merged_headers = merge_browser_headers(
                 referrer.as_deref(),
                 user_agent.as_deref(),
                 cookie.as_deref(),
                 headers.as_ref(),
             );
-            let req = AddDownloadRequest {
-                url,
-                filename,
-                save_dir,
+            let request_headers = sanitize_request_headers(merged_headers.as_ref());
+
+            if auto_start.unwrap_or(false) {
+                let req = AddDownloadRequest {
+                    url: parsed.to_string(),
+                    filename,
+                    save_dir,
+                    connections,
+                    speed_limit_bps: None,
+                    sha256_expected: None,
+                    request_headers,
+                };
+                return match create_and_enqueue_download(Some(app), state, req).await {
+                    Ok(task) => BrowserResponse::ok_task(task.id),
+                    Err(err) => BrowserResponse::err(err),
+                };
+            }
+
+            let payload = BrowserDownloadPayload {
+                url: parsed.to_string(),
+                filename: filename.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                save_dir: save_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 connections,
-                speed_limit_bps: None,
-                sha256_expected: None,
                 request_headers,
             };
-            match create_and_enqueue_download(Some(app), state, req).await {
-                Ok(task) => BrowserResponse::ok_task(task.id),
-                Err(err) => BrowserResponse::err(err),
+            let window_exists = app.get_webview_window(tray::MAIN_WINDOW_LABEL).is_some();
+            if !window_exists {
+                state.push_pending_browser_download(payload.clone());
             }
+            tray::show_main_window(&app);
+            if window_exists {
+                if let Err(err) = app.emit(DOWNLOAD_REQUEST_EVENT, payload) {
+                    return BrowserResponse::err(format!("Failed to open download popup: {err}"));
+                }
+            }
+            BrowserResponse::ok_message("prompted")
         }
         BrowserMessage::BatchLinks {
             page_url,

@@ -4,6 +4,7 @@ import type {
   AddDownloadRequest,
   AppSettings,
   BrowserBatchPayload,
+  BrowserDownloadPayload,
   DownloadTask,
 } from "@/types/download";
 import {
@@ -18,6 +19,9 @@ export function useDownloadsWorkbench() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
   const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
+  const [browserDownloadQueue, setBrowserDownloadQueue] = useState<
+    BrowserDownloadPayload[]
+  >([]);
   const [batchPayload, setBatchPayload] = useState<BrowserBatchPayload | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
@@ -95,6 +99,33 @@ export function useDownloadsWorkbench() {
         if (active) setActionError(formatError(err));
       });
 
+    let unlistenBrowserDownload: (() => void) | undefined;
+    void tauriApi
+      .takePendingBrowserDownloads()
+      .then((pending) => {
+        if (active && pending.length > 0) {
+          setBrowserDownloadQueue((prev) => [...prev, ...pending]);
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
+    void tauriApi
+      .onBrowserDownloadRequest((payload) => {
+        if (active) setBrowserDownloadQueue((prev) => [...prev, payload]);
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenBrowserDownload = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
     let unlistenBatch: (() => void) | undefined;
     void tauriApi
       .onBrowserBatchLinks((payload) => {
@@ -115,6 +146,7 @@ export function useDownloadsWorkbench() {
       active = false;
       unlisten?.();
       unlistenClipboard?.();
+      unlistenBrowserDownload?.();
       unlistenBatch?.();
     };
   }, []);
@@ -194,6 +226,8 @@ export function useDownloadsWorkbench() {
     completedQueue,
     clipboardUrl,
     clearClipboardUrl: () => setClipboardUrl(null),
+    browserDownloadQueue,
+    shiftBrowserDownload: () => setBrowserDownloadQueue((prev) => prev.slice(1)),
     batchPayload,
     clearBatchPayload: () => setBatchPayload(null),
     actionError,

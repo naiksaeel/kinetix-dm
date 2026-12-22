@@ -93,9 +93,15 @@ pub async fn create_and_enqueue_download(
         .unwrap_or(settings.default_connections)
         .clamp(1, 16);
 
-    let request_headers = sanitize_request_headers(request.request_headers.as_ref());
+    let mut request_headers = sanitize_request_headers(request.request_headers.as_ref());
     let probe =
         probe_url_with_headers(&state.client, parsed.as_str(), request_headers.as_ref()).await?;
+    if let Some(referer) = probe.suggested_referer.as_deref() {
+        let headers = request_headers.get_or_insert_with(Default::default);
+        headers
+            .entry("referer".to_string())
+            .or_insert_with(|| referer.to_string());
+    }
     let base_filename = resolve_download_filename(
         parsed.as_str(),
         request.filename.as_deref(),

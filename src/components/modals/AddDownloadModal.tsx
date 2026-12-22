@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { FolderOpen } from "lucide-react";
+import { ExternalLink, FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,9 +15,20 @@ import type { AddDownloadRequest } from "@/types/download";
 import { formatError } from "@/utils/format";
 import { CONNECTIONS_BOUNDS, parseBoundedInteger } from "@/utils/settingsForm";
 
+function isBrowserBlockedError(message: string | null): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return lower.includes("403") || lower.includes("cloudflare") || lower.includes("security challenge");
+}
+
 interface AddDownloadModalProps {
   open: boolean;
   initialUrl?: string | null;
+  initialFilename?: string | null;
+  initialSaveDir?: string | null;
+  initialConnections?: number | null;
+  initialHeaders?: Record<string, string> | null;
+  isBrowserPrompt?: boolean;
   defaultConnections: number;
   defaultSaveDir: string;
   onClose: () => void;
@@ -27,6 +38,11 @@ interface AddDownloadModalProps {
 export function AddDownloadModal({
   open,
   initialUrl,
+  initialFilename,
+  initialSaveDir,
+  initialConnections,
+  initialHeaders,
+  isBrowserPrompt = false,
   defaultConnections,
   defaultSaveDir,
   onClose,
@@ -43,22 +59,38 @@ export function AddDownloadModal({
   const [submitting, setSubmitting] = useState(false);
   const wasOpenRef = useRef(false);
   const sessionIdRef = useRef(0);
+  const lastPromptUrlRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     const isOpening = open && !wasOpenRef.current;
+    const isNewBrowserPrompt =
+      open &&
+      wasOpenRef.current &&
+      isBrowserPrompt &&
+      initialUrl !== lastPromptUrlRef.current;
     wasOpenRef.current = open;
-    if (!isOpening) {
+    if (!isOpening && !isNewBrowserPrompt) {
       return;
     }
+    lastPromptUrlRef.current = initialUrl;
     sessionIdRef.current += 1;
     setUrl(initialUrl ?? "");
-    setFilename("");
+    setFilename(initialFilename ?? "");
     setSha256("");
-    setSaveDir(defaultSaveDir);
-    setConnectionsInput(String(defaultConnections));
+    setSaveDir(initialSaveDir ?? defaultSaveDir);
+    setConnectionsInput(String(initialConnections ?? defaultConnections));
     setError(null);
     setSubmitting(false);
-  }, [open, initialUrl, defaultSaveDir, defaultConnections]);
+  }, [
+    open,
+    initialUrl,
+    initialFilename,
+    initialSaveDir,
+    initialConnections,
+    isBrowserPrompt,
+    defaultSaveDir,
+    defaultConnections,
+  ]);
 
   function resetFormFields() {
     setUrl("");
@@ -122,6 +154,7 @@ export function AddDownloadModal({
         saveDir: saveDir.trim() || undefined,
         connections: parsedConnections.value,
         sha256Expected: sha256.trim() || undefined,
+        requestHeaders: initialHeaders ?? undefined,
       });
       const isSameSession = sessionIdRef.current === activeSessionId;
       if (isSameSession) {
@@ -139,6 +172,19 @@ export function AddDownloadModal({
       }
     }
   }
+
+  async function handleOpenInBrowser() {
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) return;
+    try {
+      await tauriApi.openInBrowser(trimmedUrl);
+      handleClose();
+    } catch (err) {
+      setError(formatError(err));
+    }
+  }
+
+  const showOpenInBrowserFallback = isBrowserBlockedError(error) && url.trim().length > 0;
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && handleClose()}>
@@ -236,7 +282,29 @@ export function AddDownloadModal({
             />
           </div>
 
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {initialHeaders && Object.keys(initialHeaders).length > 0 && (
+            <p className="rounded border border-primary/30 bg-primary/10 px-2 py-1 text-[11px] text-primary">
+              Browser cookies &amp; headers attached for this download.
+            </p>
+          )}
+
+          {error && (
+            <div className="space-y-1.5 rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+              <p>{error}</p>
+              {showOpenInBrowserFallback && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleOpenInBrowser()}
+                  className="h-7 text-xs text-foreground"
+                >
+                  <ExternalLink className="size-3.5" />
+                  <span>Open in Browser</span>
+                </Button>
+              )}
+            </div>
+          )}
 
           <DialogFooter className="pt-1">
             <Button type="button" size="sm" variant="outline" onClick={handleClose}>

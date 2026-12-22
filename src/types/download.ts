@@ -66,6 +66,14 @@ export interface AddDownloadRequest {
   requestHeaders?: Record<string, string> | null;
 }
 
+export interface BrowserDownloadPayload {
+  url: string;
+  filename?: string | null;
+  saveDir?: string | null;
+  connections?: number | null;
+  requestHeaders?: Record<string, string> | null;
+}
+
 export interface BrowserLinkItem {
   url: string;
   filename?: string | null;

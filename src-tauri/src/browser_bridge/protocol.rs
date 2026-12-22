@@ -15,6 +15,7 @@ pub const BRIDGE_CONFIG_FILENAME: &str = "bridge.json";
 pub const MANIFEST_DIR_NAME: &str = "native-messaging";
 pub const MANIFEST_FILENAME: &str = "com.kinetixdm.host.json";
 pub const BATCH_LINKS_EVENT: &str = "browser://batch-links";
+pub const DOWNLOAD_REQUEST_EVENT: &str = "browser://download-request";
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_LINKS: usize = 500;
 
@@ -52,6 +53,20 @@ pub struct BrowserBatchPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownloadPayload {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub save_dir: Option<String>,
+    #[serde(default)]
+    pub connections: Option<usize>,
+    #[serde(default)]
+    pub request_headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserMessage {
     Ping,
@@ -72,6 +87,8 @@ pub enum BrowserMessage {
         cookie: Option<String>,
         #[serde(default)]
         headers: Option<HashMap<String, String>>,
+        #[serde(default)]
+        auto_start: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     BatchLinks {
@@ -301,6 +318,7 @@ mod tests {
             user_agent: Some("Mozilla/5.0".to_string()),
             cookie: Some("sid=123".to_string()),
             headers: None,
+            auto_start: None,
         };
         let mut buf = Vec::new();
         write_length_prefixed_json(&mut buf, &msg).unwrap();
@@ -339,5 +357,29 @@ mod tests {
         assert_eq!(merged.get("user-agent").map(String::as_str), Some("TestUA"));
         assert_eq!(merged.get("cookie").map(String::as_str), Some("a=b"));
         assert_eq!(merged.get("accept").map(String::as_str), Some("*/*"));
+    }
+
+    #[test]
+    fn deserializes_exact_extension_add_and_batch_payloads() {
+        let add_json = r#"{
+            "type": "add_download",
+            "url": "https://cdn.example.com/file.zip",
+            "filename": "file.zip",
+            "referrer": "https://example.com/page",
+            "userAgent": "Mozilla/5.0",
+            "cookie": "sid=abc"
+        }"#;
+        let parsed: BrowserMessage = serde_json::from_str(add_json).unwrap();
+        assert!(matches!(parsed, BrowserMessage::AddDownload { .. }));
+
+        let batch_json = r#"{
+            "type": "batch_links",
+            "pageUrl": "https://example.com/downloads",
+            "referrer": "https://example.com/downloads",
+            "userAgent": "Mozilla/5.0",
+            "links": [{ "url": "https://example.com/a.zip", "text": "A" }]
+        }"#;
+        let parsed_batch: BrowserMessage = serde_json::from_str(batch_json).unwrap();
+        assert!(matches!(parsed_batch, BrowserMessage::BatchLinks { .. }));
     }
 }

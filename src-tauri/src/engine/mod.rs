@@ -50,6 +50,7 @@ pub struct ProbeResult {
     pub suggested_filename: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub suggested_referer: Option<String>,
 }
 
 /// Filters caller-supplied HTTP headers down to safe browser-download headers,
@@ -138,6 +139,81 @@ fn remote_resource_changed(task: &DownloadTask, probe: &ProbeResult) -> bool {
     false
 }
 
+fn same_origin_referer(url_str: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url_str).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}/")),
+        None => Some(format!("{scheme}://{host}/")),
+    }
+}
+
+fn is_cloudflare_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
+}
+
+fn format_probe_http_error(resp: &reqwest::Response) -> String {
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN && is_cloudflare_challenge(resp.headers()) {
+        return "Blocked by a browser security challenge (Cloudflare HTTP 403). Open the page in your browser, complete the verification there, and start the actual file download.".to_string();
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return "Server returned HTTP 403 Forbidden (site may require browser cookies/session or block automated requests — try downloading via the KinetixDM browser extension)".to_string();
+    }
+    format!("Server returned HTTP {status}")
+}
+
+fn probe_result_from_response(
+    original_url: &str,
+    resp: &reqwest::Response,
+    supports_ranges: bool,
+    head_filename: Option<String>,
+    head_etag: Option<String>,
+    head_last_modified: Option<String>,
+    head_final_url: Option<String>,
+    suggested_referer: Option<String>,
+) -> ProbeResult {
+    let final_url = resolved_final_url(original_url, resp.url()).or(head_final_url);
+    let suggested_filename = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+        .or(head_filename);
+    let etag = header_trimmed(resp.headers(), ETAG).or(head_etag);
+    let last_modified = header_trimmed(resp.headers(), LAST_MODIFIED).or(head_last_modified);
+
+    let total_bytes = if supports_ranges {
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split('/').nth(1))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+    } else {
+        resp.headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+
+    ProbeResult {
+        final_url,
+        total_bytes,
+        supports_ranges,
+        suggested_filename,
+        etag,
+        last_modified,
+        suggested_referer,
+    }
+}
+
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResult, String> {
     probe_url_with_headers(client, url, None).await
 }
@@ -148,6 +224,7 @@ pub async fn probe_url_with_headers(
     request_headers: Option<&HashMap<String, String>>,
 ) -> Result<ProbeResult, String> {
     let extra_headers = build_header_map(request_headers);
+    let has_referer = extra_headers.contains_key(reqwest::header::REFERER);
     let mut head_filename = None;
     let mut head_etag = None;
     let mut head_last_modified = None;
@@ -181,64 +258,99 @@ pub async fn probe_url_with_headers(
                     suggested_filename: head_filename,
                     etag: head_etag,
                     last_modified: head_last_modified,
+                    suggested_referer: None,
                 });
             }
         }
     }
 
-    let resp = client
+    let mut resp = client
         .get(url)
-        .headers(extra_headers)
+        .headers(extra_headers.clone())
         .header(RANGE, "bytes=0-0")
         .send()
         .await
         .map_err(|e| format!("Failed to reach URL: {e}"))?;
 
-    let final_url = resolved_final_url(url, resp.url()).or(head_final_url);
-    let get_filename = resp
-        .headers()
-        .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_disposition_filename)
-        .or(head_filename);
-    let etag = header_trimmed(resp.headers(), ETAG).or(head_etag);
-    let last_modified = header_trimmed(resp.headers(), LAST_MODIFIED).or(head_last_modified);
+    let mut used_referer: Option<String> = None;
+
+    // Some CDNs return 403 without a same-origin Referer header on direct links.
+    // Skip retries when the server explicitly returns a browser challenge.
+    let is_challenge = is_cloudflare_challenge(resp.headers());
+    let should_retry_with_referer =
+        resp.status() == reqwest::StatusCode::FORBIDDEN && !has_referer && !is_challenge;
+    if should_retry_with_referer {
+        if let Some(referer) = same_origin_referer(url) {
+            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+                let mut retry_headers = extra_headers.clone();
+                retry_headers.insert(reqwest::header::REFERER, ref_val);
+                if let Ok(retry_resp) = client
+                    .get(url)
+                    .headers(retry_headers.clone())
+                    .header(RANGE, "bytes=0-0")
+                    .send()
+                    .await
+                {
+                    let is_better = retry_resp.status().is_success()
+                        || retry_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                        || retry_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE;
+                    if is_better {
+                        used_referer = Some(referer);
+                        resp = retry_resp;
+                    } else if let Ok(plain_resp) =
+                        client.get(url).headers(retry_headers).send().await
+                    {
+                        if plain_resp.status().is_success() {
+                            used_referer = Some(referer);
+                            resp = plain_resp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Some servers reject Range: bytes=0-0 with 403 or 416 (e.g., 0-byte files) on valid GET URLs.
+    let should_retry_plain_get = !is_challenge
+        && matches!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    if should_retry_plain_get {
+        if let Ok(plain_resp) = client.get(url).headers(extra_headers).send().await {
+            if plain_resp.status().is_success() {
+                resp = plain_resp;
+            }
+        }
+    }
 
     if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let total_bytes = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split('/').nth(1))
-            .and_then(|n| n.parse::<u64>().ok());
-        return Ok(ProbeResult {
-            final_url,
-            total_bytes,
-            supports_ranges: true,
-            suggested_filename: get_filename,
-            etag,
-            last_modified,
-        });
+        return Ok(probe_result_from_response(
+            url,
+            &resp,
+            true,
+            head_filename,
+            head_etag,
+            head_last_modified,
+            head_final_url,
+            used_referer,
+        ));
     }
 
     if !resp.status().is_success() {
-        return Err(format!("Server returned HTTP {}", resp.status()));
+        return Err(format_probe_http_error(&resp));
     }
 
-    let total_bytes = resp
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    Ok(ProbeResult {
-        final_url,
-        total_bytes,
-        supports_ranges: false,
-        suggested_filename: get_filename,
-        etag,
-        last_modified,
-    })
+    Ok(probe_result_from_response(
+        url,
+        &resp,
+        false,
+        head_filename,
+        head_etag,
+        head_last_modified,
+        head_final_url,
+        used_referer,
+    ))
 }
 
 pub fn build_segments(total_bytes: Option<u64>, connections: usize, supports_ranges: bool) -> Vec<SegmentProgress> {
@@ -2236,6 +2348,7 @@ mod tests {
                 suggested_filename: None,
                 etag: Some("\"v2\"".to_string()),
                 last_modified: None,
+                suggested_referer: None,
             },
         );
         assert_eq!(task.connections, 1);
@@ -2251,6 +2364,7 @@ mod tests {
                 suggested_filename: None,
                 etag: Some("\"v3\"".to_string()),
                 last_modified: None,
+                suggested_referer: None,
             },
         );
         assert_eq!(task.connections, 8);
@@ -2567,6 +2681,23 @@ mod tests {
         assert!(!cleaned.contains_key("host"));
         assert!(!cleaned.contains_key("range"));
         assert!(!cleaned.contains_key("authorization"));
+    }
+
+    #[test]
+    fn same_origin_referer_and_challenge_detection_are_well_formed() {
+        assert_eq!(
+            super::same_origin_referer("https://cdn.example.com/path/file.zip?x=1").as_deref(),
+            Some("https://cdn.example.com/")
+        );
+        assert_eq!(
+            super::same_origin_referer("http://127.0.0.1:8080/a.bin").as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        assert!(super::is_cloudflare_challenge(&headers));
+        headers.insert("cf-mitigated", HeaderValue::from_static("none"));
+        assert!(!super::is_cloudflare_challenge(&headers));
     }
 
     #[test]

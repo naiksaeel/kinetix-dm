@@ -99,8 +99,10 @@ src-tauri/src/
 - `get_browser_host_status() -> BrowserHostStatus`
 - `register_browser_host(extension_id: String, host_path: Option<String>) -> BrowserHostStatus`
 - `unregister_browser_host() -> BrowserHostStatus`
+- `take_pending_browser_downloads() -> Vec<BrowserDownloadPayload>`
 
 ### Events (`listen`)
 - `download://progress` — Emits a single `DownloadTask` (`serde` camelCase) snapshot on status transitions (start, pause, complete, error) and every ~150 ms during active transfers (`tauriApi.onDownloadProgress`).
 - `clipboard://url-detected` — Emits a detected downloadable `http(s)` URL string when `clipboard_watch` is enabled (`tauriApi.onClipboardUrl`).
+- `browser://download-request` — Emits a `BrowserDownloadPayload` from `KinetixDM-host.exe` to open `AddDownloadModal` with browser cookies/headers attached (`tauriApi.onBrowserDownloadRequest`).
 - `browser://batch-links` — Emits a `BrowserBatchPayload` from `KinetixDM-host.exe` to open `BatchGrabberModal` (`tauriApi.onBrowserBatchLinks`).

@@ -51,7 +51,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `platform::read_clipboard_text` runs on the Tokio worker thread instead of `spawn_blocking` and caps reads by `MAX_UTF16_UNITS` without checking `GlobalSize(handle)`.
   - Tray **Exit** calls `app.exit(0)` immediately without pausing/flushing active workers' latest `.part` progress to SQLite (up to 1.5 s since the last checkpoint).
   - `recreate_main_window` silently discards `WebviewWindowBuilder::from_config`/`.build()` errors instead of logging them, and `toggle_main_window` hides/destroys a visible-but-unfocused window on first tray click instead of bringing it to front.
-  - `spawn_clipboard_watcher` never clears `last_emitted` when non-download text is copied, so copying URL A → cancelling → copying plain text → copying URL A again suppresses re-detection.
+  - `spawn_clipboard_watcher` now clears `last_emitted` when non-download text or empty/non-text content is copied (re-detecting URL A after plain text).
 
 - `[TODO]` **Add verification status feedback & expose `Pause All` / `Resume All` in UI (`src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`)**
   - On multi-GB downloads with `sha256_expected`, the UI shows `100%` / `Downloading` at `0 B/s` while `verify_file_sha256` hashes `.part` on disk; consider showing a `Verifying` indicator.
@@ -75,7 +75,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `name.rsplit('.').next()` returns the entire filename when there is no dot, so extensionless files named `zip`, `mp4`, or `iso` get miscategorized instead of defaulting to `Documents`; use `rsplit_once('.')`.
 
 - `[TODO]` **`probe_url` `416` edge case on 0-byte files without `HEAD` and missing `abort_rx` loop-top check (`src-tauri/src/engine/mod.rs`)**
-  - If `HEAD` fails (e.g., `405 Method Not Allowed`) on a 0-byte file, the `GET Range: bytes=0-0` fallback receives `HTTP 416` and errors out instead of treating it as a 0-byte non-ranged file.
+  - `[DONE]` If `HEAD` fails (e.g., `405 Method Not Allowed`) on a 0-byte file, `probe_url_with_headers` now retries plain `GET` without `Range` when `GET Range: bytes=0-0` returns `HTTP 416` (or `403`).
   - Add an explicit `if *abort_rx.borrow()` check alongside `cancel_rx` at the top of the `stream.next()` loop in `attempt_segment_transfer`.
 
 - `[TODO]` **Silent file-delete failures and path normalization in `commands/downloads.rs` (`src-tauri/src/commands/downloads.rs`)**

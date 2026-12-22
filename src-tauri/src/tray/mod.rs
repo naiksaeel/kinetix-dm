@@ -120,13 +120,20 @@ pub fn toggle_main_window(app: &AppHandle) {
     recreate_main_window(app);
 }
 
+fn bring_window_to_front(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    // Temporarily toggle topmost so Windows lifts KinetixDM above the active browser window.
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_focus();
+    let _ = window.set_always_on_top(false);
+}
+
 /// Ensures the main WebView2 window is visible and focused, recreating it if destroyed
 /// in low-RAM tray mode.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        bring_window_to_front(&window);
         return;
     }
     recreate_main_window(app);
@@ -147,7 +154,7 @@ fn recreate_main_window(app: &AppHandle) {
 
     if let Ok(builder) = WebviewWindowBuilder::from_config(app, window_config) {
         if let Ok(window) = builder.build() {
-            let _ = window.set_focus();
+            bring_window_to_front(&window);
         }
     }
 }

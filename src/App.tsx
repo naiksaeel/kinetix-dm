@@ -35,6 +35,8 @@ export function App() {
     completedQueue,
     clipboardUrl,
     clearClipboardUrl,
+    browserDownloadQueue,
+    shiftBrowserDownload,
     batchPayload,
     clearBatchPayload,
     actionError,
@@ -78,14 +80,22 @@ export function App() {
     selectedTask !== null && PAUSABLE_STATUSES.has(selectedTask.status);
   const canResumeSelected =
     selectedTask !== null && RESUMABLE_STATUSES.has(selectedTask.status);
+  const activeBrowserPrompt = browserDownloadQueue[0] ?? null;
   const hasOtherModalOpen =
     showSettingsModal ||
     pendingRemoveTask !== null ||
     completedQueue.length > 0 ||
     batchPayload !== null;
-  const isAddModalOpen = showAddModal || (clipboardUrl !== null && !hasOtherModalOpen);
+  const isAddModalOpen =
+    showAddModal ||
+    activeBrowserPrompt !== null ||
+    (clipboardUrl !== null && !hasOtherModalOpen);
 
   function closeAddModal() {
+    if (activeBrowserPrompt !== null) {
+      shiftBrowserDownload();
+      return;
+    }
     setShowAddModal(false);
     clearClipboardUrl();
   }
@@ -179,7 +189,14 @@ export function App() {
 
       <AddDownloadModal
         open={isAddModalOpen}
-        initialUrl={showAddModal ? null : clipboardUrl}
+        initialUrl={
+          activeBrowserPrompt?.url ?? (showAddModal ? null : clipboardUrl)
+        }
+        initialFilename={activeBrowserPrompt?.filename ?? null}
+        initialSaveDir={activeBrowserPrompt?.saveDir ?? null}
+        initialConnections={activeBrowserPrompt?.connections ?? null}
+        initialHeaders={activeBrowserPrompt?.requestHeaders ?? null}
+        isBrowserPrompt={activeBrowserPrompt !== null}
         defaultConnections={settings.defaultConnections}
         defaultSaveDir={settings.defaultSaveDir}
         onClose={closeAddModal}

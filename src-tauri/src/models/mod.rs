@@ -163,12 +163,28 @@ pub struct AppState {
     minimize_to_tray: AtomicBool,
     clipboard_watch: AtomicBool,
     exiting: AtomicBool,
+    pending_browser_downloads:
+        std::sync::Mutex<Vec<crate::browser_bridge::protocol::BrowserDownloadPayload>>,
 }
 
 impl AppState {
     fn build_client() -> reqwest::Client {
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        );
+        default_headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         reqwest::Client::builder()
-            .user_agent("KinetixDM/0.1")
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .default_headers(default_headers)
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .build()
@@ -198,6 +214,7 @@ impl AppState {
             minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
             clipboard_watch: AtomicBool::new(initial_clipboard_watch),
             exiting: AtomicBool::new(false),
+            pending_browser_downloads: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -223,7 +240,29 @@ impl AppState {
             minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
             clipboard_watch: AtomicBool::new(initial_clipboard_watch),
             exiting: AtomicBool::new(false),
+            pending_browser_downloads: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn push_pending_browser_download(
+        &self,
+        payload: crate::browser_bridge::protocol::BrowserDownloadPayload,
+    ) {
+        let mut pending = self
+            .pending_browser_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.push(payload);
+    }
+
+    pub fn take_pending_browser_downloads(
+        &self,
+    ) -> Vec<crate::browser_bridge::protocol::BrowserDownloadPayload> {
+        let mut pending = self
+            .pending_browser_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *pending)
     }
 
     /// Assigns a monotonically increasing run ID as the active generation for a task.
