@@ -55,12 +55,12 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 ---
 
 ## Phase 5 — Browser Integration (Chrome / Edge)
-- [TODO] Resolve Section 7 major re-audit bugs in `docs/KNOWN_ISSUES.md` (`ConnectionQueue::remove_waiter` wakeup, SQLite migrations for `speed_limit_bps`/`sha256_expected` + startup error logging, redirected `final_url` persistence/host-queue keying, `upsert_task_async` rollback, `AddDownloadModal` in-flight close guard)
-- [TODO] Build Chromium Manifest V3 extension to intercept/send download URLs, headers, and cookies
-- [TODO] Build lightweight Rust Native Messaging host binary (`KinetixDM-host.exe`)
-- [TODO] Register Native Messaging manifest in Windows Registry (`HKCU\Software\Google\Chrome\NativeMessagingHosts` & Edge)
-- [TODO] Support batch/multi-link grabber dialog from browser selection
-- [TODO] Configure a restrictive WebView2 CSP in `src-tauri/tauri.conf.json` before release
+- [DONE] Resolve Section 7 major re-audit bugs in `docs/KNOWN_ISSUES.md` (`ConnectionQueue::remove_waiter` wakeup, SQLite migrations for `speed_limit_bps`/`sha256_expected` + startup error logging, redirected `final_url` persistence/host-queue keying, `upsert_task_async` rollback, `AddDownloadModal` in-flight close guard)
+- [DONE] Build Chromium Manifest V3 extension to intercept/send download URLs, headers, and cookies
+- [DONE] Build lightweight Rust Native Messaging host binary (`KinetixDM-host.exe`)
+- [DONE] Register Native Messaging manifest in Windows Registry (`HKCU\Software\Google\Chrome\NativeMessagingHosts` & Edge)
+- [DONE] Support batch/multi-link grabber dialog from browser selection
+- [DONE] Configure a restrictive WebView2 CSP in `src-tauri/tauri.conf.json` before release
 
 **Acceptance Criteria:** Clicking a downloadable file in Chrome/Edge can hand off directly to KinetixDM with referrer/auth cookies intact.
 

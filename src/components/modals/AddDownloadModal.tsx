@@ -42,6 +42,7 @@ export function AddDownloadModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const wasOpenRef = useRef(false);
+  const sessionIdRef = useRef(0);
 
   useEffect(() => {
     const isOpening = open && !wasOpenRef.current;
@@ -49,12 +50,14 @@ export function AddDownloadModal({
     if (!isOpening) {
       return;
     }
+    sessionIdRef.current += 1;
     setUrl(initialUrl ?? "");
     setFilename("");
     setSha256("");
     setSaveDir(defaultSaveDir);
     setConnectionsInput(String(defaultConnections));
     setError(null);
+    setSubmitting(false);
   }, [open, initialUrl, defaultSaveDir, defaultConnections]);
 
   function resetFormFields() {
@@ -65,6 +68,8 @@ export function AddDownloadModal({
   }
 
   function handleClose() {
+    sessionIdRef.current += 1;
+    setSubmitting(false);
     resetFormFields();
     onClose();
   }
@@ -107,6 +112,7 @@ export function AddDownloadModal({
       return;
     }
 
+    const activeSessionId = sessionIdRef.current;
     setError(null);
     setSubmitting(true);
     try {
@@ -117,11 +123,20 @@ export function AddDownloadModal({
         connections: parsedConnections.value,
         sha256Expected: sha256.trim() || undefined,
       });
-      handleClose();
+      const isSameSession = sessionIdRef.current === activeSessionId;
+      if (isSameSession) {
+        handleClose();
+      }
     } catch (err) {
-      setError(formatError(err));
+      const isSameSession = sessionIdRef.current === activeSessionId;
+      if (isSameSession) {
+        setError(formatError(err));
+      }
     } finally {
-      setSubmitting(false);
+      const isSameSession = sessionIdRef.current === activeSessionId;
+      if (isSameSession) {
+        setSubmitting(false);
+      }
     }
   }
 

@@ -7,6 +7,7 @@ import { ErrorBanner } from "@/components/layout/ErrorBanner";
 import { StatusBar } from "@/components/layout/StatusBar";
 import { TitleToolbar } from "@/components/layout/TitleToolbar";
 import { AddDownloadModal } from "@/components/modals/AddDownloadModal";
+import { BatchGrabberModal } from "@/components/modals/BatchGrabberModal";
 import { DownloadCompleteModal } from "@/components/modals/DownloadCompleteModal";
 import { RemoveDownloadModal } from "@/components/modals/RemoveDownloadModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
@@ -34,10 +35,13 @@ export function App() {
     completedQueue,
     clipboardUrl,
     clearClipboardUrl,
+    batchPayload,
+    clearBatchPayload,
     actionError,
     dismissError,
     shiftCompleted,
     addDownload,
+    addBatchDownloads,
     pauseById,
     resumeById,
     openFolder,
@@ -75,7 +79,10 @@ export function App() {
   const canResumeSelected =
     selectedTask !== null && RESUMABLE_STATUSES.has(selectedTask.status);
   const hasOtherModalOpen =
-    showSettingsModal || pendingRemoveTask !== null || completedQueue.length > 0;
+    showSettingsModal ||
+    pendingRemoveTask !== null ||
+    completedQueue.length > 0 ||
+    batchPayload !== null;
   const isAddModalOpen = showAddModal || (clipboardUrl !== null && !hasOtherModalOpen);
 
   function closeAddModal() {
@@ -89,11 +96,13 @@ export function App() {
     showSettingsModal,
     pendingRemoveTask,
     hasCompletedModal: completedQueue.length > 0,
+    hasBatchModal: batchPayload !== null,
     onOpenAddModal: () => setShowAddModal(true),
     onCloseAddModal: closeAddModal,
     onCloseSettingsModal: () => setShowSettingsModal(false),
     onCloseRemoveModal: () => setPendingRemoveId(null),
     onCloseCompletedModal: shiftCompleted,
+    onCloseBatchModal: clearBatchPayload,
     onRequestRemove: (task) => setPendingRemoveId(task.id),
     onPause: (id) => void pauseById(id),
     onResume: (id) => void resumeById(id),
@@ -193,6 +202,14 @@ export function App() {
         task={pendingRemoveTask}
         onClose={() => setPendingRemoveId(null)}
         onConfirm={handleRemoveDownload}
+      />
+
+      <BatchGrabberModal
+        payload={batchPayload}
+        defaultSaveDir={settings.defaultSaveDir}
+        defaultConnections={settings.defaultConnections}
+        onClose={clearBatchPayload}
+        onSubmitBatch={addBatchDownloads}
       />
     </TooltipProvider>
   );

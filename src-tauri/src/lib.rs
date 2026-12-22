@@ -1,3 +1,4 @@
+pub mod browser_bridge;
 pub mod clipboard;
 pub mod commands;
 pub mod db;
@@ -22,8 +23,16 @@ pub fn run() {
                 Ok(dir) => {
                     let db_path = dir.join("kinetixdm.db");
                     match Database::open_path(&db_path) {
-                        Ok(db) => AppState::from_database(Arc::new(db))
-                            .unwrap_or_else(|_| AppState::new()),
+                        Ok(db) => match AppState::from_database(Arc::new(db)) {
+                            Ok(state) => state,
+                            Err(err) => {
+                                eprintln!(
+                                    "Failed to load persisted state from {}: {err}",
+                                    db_path.display()
+                                );
+                                AppState::new()
+                            }
+                        },
                         Err(err) => {
                             eprintln!("Failed to open SQLite DB at {}: {err}", db_path.display());
                             AppState::new()
@@ -38,6 +47,20 @@ pub fn run() {
 
             let state_arc = Arc::new(app_state);
             app.manage(Arc::clone(&state_arc));
+            if let Ok(app_data_dir) = app.path().app_data_dir() {
+                match browser_bridge::server::spawn_bridge_server(
+                    app.handle().clone(),
+                    Arc::clone(&state_arc),
+                    app_data_dir,
+                ) {
+                    Ok(guard) => {
+                        app.manage(guard);
+                    }
+                    Err(err) => {
+                        eprintln!("Failed to start browser bridge server: {err}");
+                    }
+                }
+            }
             tray::setup_tray(app)?;
             clipboard::spawn_clipboard_watcher(app.handle().clone(), state_arc);
             Ok(())
@@ -52,6 +75,9 @@ pub fn run() {
             commands::downloads::open_downloaded_file,
             commands::settings::get_settings,
             commands::settings::update_settings,
+            commands::browser::get_browser_host_status,
+            commands::browser::register_browser_host,
+            commands::browser::unregister_browser_host,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

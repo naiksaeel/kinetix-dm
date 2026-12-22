@@ -37,9 +37,17 @@
 ```text
 src-tauri/src/
 ├── main.rs              # Windows subsystem entrypoint
-├── lib.rs               # Tauri builder, dialog/opener plugins, SQLite AppState setup, IPC handler
+├── bin/
+│   └── kinetixdm_host.rs # Native Messaging host binary (KinetixDM-host.exe) for Chrome/Edge
+├── lib.rs               # Tauri builder, dialog/opener plugins, SQLite AppState, browser bridge setup
+├── browser_bridge/
+│   ├── mod.rs
+│   ├── protocol.rs      # Native Messaging framing, DTOs, token & header helpers
+│   ├── registry.rs      # Manifest generation & HKCU Chrome/Edge registry helper
+│   └── server.rs        # Authenticated loopback TCP bridge server -> IPC/events
 ├── commands/
 │   ├── mod.rs
+│   ├── browser.rs       # get_browser_host_status, register_browser_host, unregister_browser_host
 │   ├── downloads.rs     # list, add, pause, resume, remove, open_download_folder, open_downloaded_file
 │   └── settings.rs      # get_settings, update_settings (+ sanitize_settings)
 ├── db/
@@ -72,7 +80,7 @@ src-tauri/src/
 
 ## 4. SQLite Data Model (`kinetixdm.db`)
 
-- `downloads`: `id`, `url`, `final_url`, `filename`, `save_dir`, `category`, `total_bytes`, `downloaded_bytes`, `status`, `supports_ranges`, `etag`, `last_modified`, `connections`, `requested_connections`, `speed_limit_bps`, `sha256_expected`, `error_message`, `created_at`, `completed_at`.
+- `downloads`: `id`, `url`, `final_url`, `filename`, `save_dir`, `category`, `total_bytes`, `downloaded_bytes`, `status`, `supports_ranges`, `etag`, `last_modified`, `connections`, `requested_connections`, `speed_limit_bps`, `sha256_expected`, `request_headers_json`, `error_message`, `created_at`, `completed_at`.
 - `segments`: `id`, `download_id`, `segment_index`, `start_byte`, `end_byte`, `current_byte`, `status`.
 - `settings`: `key`, `value` (JSON-encoded app config: `default_save_dir`, `default_connections`, `max_concurrent_downloads`, `global_speed_limit_bps`, `clipboard_watch`, `minimize_to_tray`).
 
@@ -88,7 +96,11 @@ src-tauri/src/
 - `open_downloaded_file(save_dir: String, filename: String) -> ()`
 - `get_settings() -> AppSettings`
 - `update_settings(settings: AppSettings) -> AppSettings` (sanitizes and returns the normalized settings)
+- `get_browser_host_status() -> BrowserHostStatus`
+- `register_browser_host(extension_id: String, host_path: Option<String>) -> BrowserHostStatus`
+- `unregister_browser_host() -> BrowserHostStatus`
 
 ### Events (`listen`)
 - `download://progress` — Emits a single `DownloadTask` (`serde` camelCase) snapshot on status transitions (start, pause, complete, error) and every ~150 ms during active transfers (`tauriApi.onDownloadProgress`).
 - `clipboard://url-detected` — Emits a detected downloadable `http(s)` URL string when `clipboard_watch` is enabled (`tauriApi.onClipboardUrl`).
+- `browser://batch-links` — Emits a `BrowserBatchPayload` from `KinetixDM-host.exe` to open `BatchGrabberModal` (`tauriApi.onBrowserBatchLinks`).

@@ -61,6 +61,8 @@ pub struct SegmentProgress {
 pub struct DownloadTask {
     pub id: String,
     pub url: String,
+    #[serde(default)]
+    pub final_url: Option<String>,
     pub filename: String,
     pub save_dir: String,
     pub category: FileCategory,
@@ -77,6 +79,8 @@ pub struct DownloadTask {
     pub speed_limit_bps: Option<u64>,
     #[serde(default)]
     pub sha256_expected: Option<String>,
+    #[serde(default)]
+    pub request_headers: Option<HashMap<String, String>>,
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub etag: Option<String>,
@@ -84,6 +88,16 @@ pub struct DownloadTask {
     pub last_modified: Option<String>,
     pub error_message: Option<String>,
     pub created_at: String,
+}
+
+impl DownloadTask {
+    pub fn effective_url(&self) -> &str {
+        self.final_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.url)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +109,8 @@ pub struct AddDownloadRequest {
     pub connections: Option<usize>,
     pub speed_limit_bps: Option<u64>,
     pub sha256_expected: Option<String>,
+    #[serde(default)]
+    pub request_headers: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

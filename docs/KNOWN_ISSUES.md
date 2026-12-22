@@ -155,23 +155,18 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 ## 7. Re-audit Major Issues
 
-- `[TODO]` **`ConnectionQueue::remove_waiter` does not notify `changed_tx`, risking indefinite waiter stalls (`src-tauri/src/engine/host_queue.rs`)**
-  - `WaiterGuard::drop` calls `remove_waiter` to remove a cancelled/aborted waiter ticket from `s.waiters` without sending on `self.changed_tx`.
-  - If another task yielded its turn in `is_turn_for_waiter` and blocked on `rx.changed()` with `wait_for = None`, cancelling the preferred waiter leaves the remaining waiter stalled with no wakeup signal — permanently deadlocking when `in_flight == 0`.
-  - Notify `self.changed_tx` when `remove_waiter` removes a waiter entry.
+- `[DONE]` **`ConnectionQueue::remove_waiter` does not notify `changed_tx`, risking indefinite waiter stalls (`src-tauri/src/engine/host_queue.rs`)**
+  - Updated `remove_waiter` to send on `self.changed_tx` whenever a waiter entry is removed so blocked secondary waiters wake immediately (with unit test `cancelling_preferred_waiter_wakes_secondary_waiter`).
 
-- `[TODO]` **Missing SQLite migrations for `speed_limit_bps` and `sha256_expected` plus silent startup load failure (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/lib.rs`)**
-  - `init_schema` calls `ensure_downloads_column` only for `requested_connections`, not for `speed_limit_bps` or `sha256_expected` (added in later Phase 4 commits). Older databases fail `load_tasks_and_recover()` with `no such column: speed_limit_bps`.
-  - In `lib.rs`, `AppState::from_database(Arc::new(db)).unwrap_or_else(|_| AppState::new())` silently discards the error without logging and falls back to an empty in-memory DB, losing all persisted downloads and settings.
+- `[DONE]` **Missing SQLite migrations for `speed_limit_bps` and `sha256_expected` plus silent startup load failure (`src-tauri/src/db/sqlite.rs`, `src-tauri/src/lib.rs`)**
+  - Added idempotent `ensure_downloads_column` migrations for `requested_connections`, `speed_limit_bps`, `sha256_expected`, and `request_headers_json` (with unit test `open_path_migrates_legacy_downloads_table_missing_phase4_columns`).
+  - Logged `AppState::from_database` errors via `eprintln!` in `lib.rs` before falling back to in-memory state.
 
-- `[TODO]` **`probe_url` drops redirected `final_url`, breaking per-host queue keying and SQLite `final_url` (`src-tauri/src/engine/mod.rs`, `src-tauri/src/db/sqlite.rs`, `src-tauri/src/models/mod.rs`)**
-  - `probe_url` follows HTTP redirects transparently without capturing `resp.url()`.
-  - As a result, `HostQueueRegistry::register_task(&task.url, ...)` keys the shared `ConnectionQueue` by the pre-redirect host rather than the actual download host/CDN, segment workers re-hit the redirector URL on every request/retry, and `downloads.final_url` in SQLite is always written as `NULL`.
+- `[DONE]` **`probe_url` drops redirected `final_url`, breaking per-host queue keying and SQLite `final_url` (`src-tauri/src/engine/mod.rs`, `src-tauri/src/db/sqlite.rs`, `src-tauri/src/models/mod.rs`, `src-tauri/src/commands/downloads.rs`)**
+  - Captured `final_url` on `ProbeResult` and `DownloadTask`, persisted/loaded it in SQLite, refreshed it on reprobes, and routed segment requests and `HostQueueRegistry::register_task` through `DownloadTask::effective_url()`.
 
-- `[TODO]` **`create_and_enqueue_download` leaves a phantom `Queued` task in memory if SQLite `upsert_task_async` fails (`src-tauri/src/commands/downloads.rs`)**
-  - `create_and_enqueue_download` inserts the task into `state.tasks` and calls `state.claim_run_id(&id)` before awaiting `state.db.upsert_task_async(task.clone())`.
-  - If the DB write fails (e.g., disk full, read-only directory, locked DB), it returns `Err` without removing the inserted task or clearing its `run_id`, leaving an orphaned `Queued` task in memory that is neither persisted nor ever enqueued.
+- `[DONE]` **`create_and_enqueue_download` leaves a phantom `Queued` task in memory if SQLite `upsert_task_async` fails (`src-tauri/src/commands/downloads.rs`)**
+  - Added `rollback_unpersisted_task` to remove the task from `state.tasks` and clear its `run_id` when `upsert_task_async` returns an error (with unit test `rollback_unpersisted_task_removes_task_and_clears_run_id`).
 
-- `[TODO]` **Closing `AddDownloadModal` during an in-flight `addDownload` probe does not guard completion (`src/components/modals/AddDownloadModal.tsx`)**
-  - Clicking **Cancel** or pressing `Escape` while `probe_url` is still in-flight (up to 15 s) closes the modal without cancelling or ignoring the pending `onSubmit` promise.
-  - When it later resolves, it still adds/starts the cancelled download and calls `handleClose()`, which can close a newly reopened `AddDownloadModal` and wipe the user's input.
+- `[DONE]` **Closing `AddDownloadModal` during an in-flight `addDownload` probe does not guard completion (`src/components/modals/AddDownloadModal.tsx`)**
+  - Guarded `handleSubmit` completion, error handling, and `setSubmitting(false)` with a monotonic `sessionIdRef` bumped on open and close so cancelled/reopened modals ignore stale promises.

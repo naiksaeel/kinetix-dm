@@ -170,7 +170,12 @@ impl ConnectionQueue {
 
     fn remove_waiter(&self, ticket: u64) {
         let mut s = self.lock_state();
+        let before = s.waiters.len();
         s.waiters.retain(|w| w.ticket != ticket);
+        let removed = s.waiters.len() != before;
+        if removed {
+            self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 
     fn release(&self, task_id: &str, was_yielding: bool) {
@@ -556,5 +561,45 @@ mod tests {
         // Second immediate 429 in same burst is debounced.
         let _ = queue.on_rate_limited(Some(2));
         assert_eq!(queue.snapshot().1, 4);
+    }
+
+    #[tokio::test]
+    async fn cancelling_preferred_waiter_wakes_secondary_waiter() {
+        let queue = Arc::new(ConnectionQueue::new(1));
+        queue.register_task("dl-1", 1);
+        queue.register_task("dl-2", 1);
+
+        // Hold the sole slot briefly so both tasks enter the waiter queue.
+        let (hold_cancel_tx, mut hold_cancel_rx) = watch::channel(false);
+        let (_hold_abort_tx, mut hold_abort_rx) = watch::channel(false);
+        let holder = queue
+            .acquire("dl-holder", &mut hold_cancel_rx, &mut hold_abort_rx)
+            .await
+            .unwrap();
+
+        let (c1_tx, mut c1_rx) = watch::channel(false);
+        let (_a1_tx, mut a1_rx) = watch::channel(false);
+        let q1 = Arc::clone(&queue);
+        let w1 = tokio::spawn(async move { q1.acquire("dl-1", &mut c1_rx, &mut a1_rx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let (_c2_tx, mut c2_rx) = watch::channel(false);
+        let (_a2_tx, mut a2_rx) = watch::channel(false);
+        let q2 = Arc::clone(&queue);
+        let w2 = tokio::spawn(async move { q2.acquire("dl-2", &mut c2_rx, &mut a2_rx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // Release holder and cancel preferred waiter w1; w2 must wake and acquire.
+        drop(holder);
+        let _ = hold_cancel_tx.send(true);
+        let _ = c1_tx.send(true);
+        assert!(w1.await.unwrap().is_none());
+
+        let p2 = tokio::time::timeout(std::time::Duration::from_secs(1), w2)
+            .await
+            .expect("secondary waiter must not stall")
+            .unwrap()
+            .expect("secondary waiter should acquire permit");
+        drop(p2);
     }
 }

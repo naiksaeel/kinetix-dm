@@ -82,8 +82,8 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `remove_download_by_id` returns `Ok(())` even if `wait_for_task_shutdown` hits its 5 s timeout or `remove_file_with_retry` fails all 10 retries (e.g., file locked by another process), leaving no warning that the file remains on disk.
   - `allocate_unique_filename` compares `t.save_dir.eq_ignore_ascii_case(save_dir)` without normalizing trailing slashes or mixed separators (`/` vs `\`).
 
-- `[TODO]` **Configure a WebView2 Content Security Policy (`src-tauri/tauri.conf.json`)**
-  - `app.security.csp` is currently `null`; define a restrictive CSP before shipping release builds (especially ahead of Phase 5 browser integration).
+- `[DONE]` **Configure a WebView2 Content Security Policy (`src-tauri/tauri.conf.json`)**
+  - Set `app.security.csp` to a restrictive policy (`default-src 'self'`, `script-src 'self'`, `connect-src 'self' ipc: http://ipc.localhost`, `object-src 'none'`, `frame-ancestors 'none'`, `form-action 'self'`, allowing inline styles for Radix/React progress bars).
 
 ---
 

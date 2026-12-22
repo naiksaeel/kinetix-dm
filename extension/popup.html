@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KinetixDM</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <header class="header">
+        <div class="title-row">
+          <img src="icons/icon32.png" alt="KinetixDM" class="logo" />
+          <span class="title">KinetixDM</span>
+        </div>
+        <span id="status-badge" class="badge badge-offline">Checking...</span>
+      </header>
+
+      <label class="toggle-row" for="intercept-toggle">
+        <span>Intercept browser downloads</span>
+        <input id="intercept-toggle" type="checkbox" />
+      </label>
+
+      <div class="actions">
+        <button id="btn-send-all" type="button" class="btn btn-primary">
+          Send All Page Links
+        </button>
+        <button id="btn-send-selected" type="button" class="btn">
+          Send Selected Links
+        </button>
+      </div>
+
+      <section class="ext-id-box">
+        <span class="label">Extension ID (for KinetixDM Settings)</span>
+        <div class="id-row">
+          <code id="ext-id">—</code>
+          <button id="btn-copy-id" type="button" class="btn btn-small">Copy</button>
+        </div>
+      </section>
+
+      <p id="message" class="message" hidden></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -120,6 +120,18 @@ pub fn toggle_main_window(app: &AppHandle) {
     recreate_main_window(app);
 }
 
+/// Ensures the main WebView2 window is visible and focused, recreating it if destroyed
+/// in low-RAM tray mode.
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    recreate_main_window(app);
+}
+
 fn recreate_main_window(app: &AppHandle) {
     let config = app
         .config()

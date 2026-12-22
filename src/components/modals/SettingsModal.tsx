@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { tauriApi } from "@/services/tauriApi";
 import type { AppSettings } from "@/types/download";
+import { BrowserIntegrationSection } from "./BrowserIntegrationSection";
 import { formatError, formatSpeed } from "@/utils/format";
 import {
   CONCURRENT_DOWNLOADS_BOUNDS,
@@ -281,6 +282,8 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
               }
             />
           </div>
+
+          <BrowserIntegrationSection />
 
           {error && <p className="text-xs text-destructive">{error}</p>}
 

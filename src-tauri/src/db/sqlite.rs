@@ -112,10 +112,10 @@ impl Database {
         let mut tasks = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, url, filename, save_dir, category, total_bytes, downloaded_bytes,
+                    "SELECT id, url, final_url, filename, save_dir, category, total_bytes, downloaded_bytes,
                             status, supports_ranges, etag, last_modified, connections,
                             requested_connections, error_message, created_at, speed_limit_bps,
-                            sha256_expected
+                            sha256_expected, request_headers_json
                      FROM downloads
                      ORDER BY rowid DESC",
                 )
@@ -123,20 +123,26 @@ impl Database {
 
             let rows = stmt
                 .query_map([], |row| {
-                    let category_str: String = row.get(4)?;
-                    let total_bytes_i64: Option<i64> = row.get(5)?;
-                    let downloaded_bytes_i64: i64 = row.get(6)?;
-                    let status_str: String = row.get(7)?;
-                    let supports_ranges_i64: i64 = row.get(8)?;
-                    let connections_i64: i64 = row.get(11)?;
-                    let requested_conns_i64: Option<i64> = row.get(12)?;
-                    let speed_limit_i64: Option<i64> = row.get(15)?;
+                    let final_url: Option<String> = row.get(2)?;
+                    let category_str: String = row.get(5)?;
+                    let total_bytes_i64: Option<i64> = row.get(6)?;
+                    let downloaded_bytes_i64: i64 = row.get(7)?;
+                    let status_str: String = row.get(8)?;
+                    let supports_ranges_i64: i64 = row.get(9)?;
+                    let connections_i64: i64 = row.get(12)?;
+                    let requested_conns_i64: Option<i64> = row.get(13)?;
+                    let speed_limit_i64: Option<i64> = row.get(16)?;
+                    let headers_json: Option<String> = row.get(18)?;
+                    let request_headers = headers_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok());
 
                     Ok(DownloadTask {
                         id: row.get(0)?,
                         url: row.get(1)?,
-                        filename: row.get(2)?,
-                        save_dir: row.get(3)?,
+                        final_url,
+                        filename: row.get(3)?,
+                        save_dir: row.get(4)?,
                         category: str_to_category(&category_str),
                         total_bytes: total_bytes_i64.map(|v| v.max(0) as u64),
                         downloaded_bytes: downloaded_bytes_i64.max(0) as u64,
@@ -147,12 +153,13 @@ impl Database {
                         connections: connections_i64.max(1) as usize,
                         requested_connections: requested_conns_i64.map(|v| v.clamp(1, 16) as usize),
                         speed_limit_bps: speed_limit_i64.and_then(|v| (v > 0).then_some(v as u64)),
-                        sha256_expected: row.get(16)?,
+                        sha256_expected: row.get(17)?,
+                        request_headers,
                         segments: Vec::new(),
-                        etag: row.get(9)?,
-                        last_modified: row.get(10)?,
-                        error_message: row.get(13)?,
-                        created_at: row.get(14)?,
+                        etag: row.get(10)?,
+                        last_modified: row.get(11)?,
+                        error_message: row.get(14)?,
+                        created_at: row.get(15)?,
                     })
                 })
                 .map_err(|e| format!("Failed to read downloads from SQLite: {e}"))?;
@@ -295,6 +302,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             requested_connections INTEGER,
             speed_limit_bps INTEGER,
             sha256_expected TEXT,
+            request_headers_json TEXT,
             error_message TEXT,
             created_at TEXT NOT NULL,
             completed_at TEXT
@@ -318,7 +326,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
 
-    ensure_downloads_column(conn, "requested_connections", "INTEGER")
+    ensure_downloads_column(conn, "requested_connections", "INTEGER")?;
+    ensure_downloads_column(conn, "speed_limit_bps", "INTEGER")?;
+    ensure_downloads_column(conn, "sha256_expected", "TEXT")?;
+    ensure_downloads_column(conn, "request_headers_json", "TEXT")
 }
 
 fn ensure_downloads_column(
@@ -389,17 +400,25 @@ fn replace_segments_in_tx(
     Ok(())
 }
 
+fn serialize_request_headers(task: &DownloadTask) -> Option<String> {
+    task.request_headers
+        .as_ref()
+        .filter(|h| !h.is_empty())
+        .and_then(|h| serde_json::to_string(h).ok())
+}
+
 fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Result<(), String> {
     let completed_at = completed_at_for_task(task);
+    let headers_json = serialize_request_headers(task);
 
     tx.execute(
         "INSERT INTO downloads (
             id, url, final_url, filename, save_dir, category, total_bytes,
             downloaded_bytes, status, supports_ranges, etag, last_modified,
             connections, requested_connections, speed_limit_bps, sha256_expected,
-            error_message, created_at, completed_at
+            request_headers_json, error_message, created_at, completed_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             final_url = excluded.final_url,
@@ -416,12 +435,13 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             requested_connections = excluded.requested_connections,
             speed_limit_bps = excluded.speed_limit_bps,
             sha256_expected = excluded.sha256_expected,
+            request_headers_json = excluded.request_headers_json,
             error_message = excluded.error_message,
             completed_at = COALESCE(excluded.completed_at, downloads.completed_at)",
         params![
             &task.id,
             &task.url,
-            Option::<&str>::None,
+            task.final_url.as_deref(),
             &task.filename,
             &task.save_dir,
             category_to_str(task.category),
@@ -435,6 +455,7 @@ fn upsert_task_in_tx(tx: &rusqlite::Transaction<'_>, task: &DownloadTask) -> Res
             task.requested_connections.map(|v| v as i64),
             task.speed_limit_bps.map(|v| v as i64),
             task.sha256_expected.as_deref(),
+            headers_json.as_deref(),
             task.error_message.as_deref(),
             &task.created_at,
             completed_at.as_deref(),
@@ -450,6 +471,7 @@ fn update_task_if_exists_in_tx(
     task: &DownloadTask,
 ) -> Result<bool, String> {
     let completed_at = completed_at_for_task(task);
+    let headers_json = serialize_request_headers(task);
 
     let updated_rows = tx
         .execute(
@@ -469,13 +491,14 @@ fn update_task_if_exists_in_tx(
                 requested_connections = ?14,
                 speed_limit_bps = ?15,
                 sha256_expected = ?16,
-                error_message = ?17,
-                completed_at = COALESCE(?18, completed_at)
+                request_headers_json = ?17,
+                error_message = ?18,
+                completed_at = COALESCE(?19, completed_at)
              WHERE id = ?1",
             params![
                 &task.id,
                 &task.url,
-                Option::<&str>::None,
+                task.final_url.as_deref(),
                 &task.filename,
                 &task.save_dir,
                 category_to_str(task.category),
@@ -489,6 +512,7 @@ fn update_task_if_exists_in_tx(
                 task.requested_connections.map(|v| v as i64),
                 task.speed_limit_bps.map(|v| v as i64),
                 task.sha256_expected.as_deref(),
+                headers_json.as_deref(),
                 task.error_message.as_deref(),
                 completed_at.as_deref(),
             ],
@@ -553,6 +577,7 @@ mod tests {
         DownloadTask {
             id: id.to_string(),
             url: "https://example.com/archive.zip".to_string(),
+            final_url: Some("https://cdn.example.com/archive.zip".to_string()),
             filename: "archive.zip".to_string(),
             save_dir: "C:\\Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -566,6 +591,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: vec![
                 SegmentProgress {
                     index: 0,
@@ -656,5 +682,59 @@ mod tests {
         task.status = DownloadStatus::Completed;
         assert!(!db.update_task_if_exists(&task).unwrap());
         assert!(db.load_tasks_and_recover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_path_migrates_legacy_downloads_table_missing_phase4_columns() {
+        let mut temp_db = std::env::temp_dir();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        temp_db.push(format!("kinetixdm_legacy_migration_{unique}.db"));
+
+        {
+            let conn = rusqlite::Connection::open(&temp_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    final_url TEXT,
+                    filename TEXT NOT NULL,
+                    save_dir TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    supports_ranges INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    connections INTEGER NOT NULL DEFAULT 1,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                INSERT INTO downloads (
+                    id, url, filename, save_dir, category, total_bytes,
+                    downloaded_bytes, status, supports_ranges, connections, created_at
+                ) VALUES (
+                    'dl-old', 'https://example.com/old.zip', 'old.zip', 'Downloads',
+                    'compressed', 1024, 256, 'paused', 1, 4, '100'
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open_path(&temp_db).unwrap();
+        let loaded = db.load_tasks_and_recover().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "dl-old");
+        assert_eq!(loaded[0].speed_limit_bps, None);
+        assert_eq!(loaded[0].sha256_expected, None);
+        assert_eq!(loaded[0].request_headers, None);
+
+        let _ = std::fs::remove_file(&temp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", temp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", temp_db.display()));
     }
 }
