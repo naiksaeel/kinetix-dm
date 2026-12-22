@@ -67,10 +67,12 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]` | `[BLOCKED]`
 ---
 
 ## Phase 6 — Appearance, Customization & UX Polish
-- [TODO] Extend `AppSettings` and `src/styles/tokens.css` with configurable theme (`dark` / `light` / `system`), accent color, and row selection highlight tokens
-- [TODO] Add font size / UI scale and table row density (`compact` / `comfortable`) controls in `SettingsModal`
-- [TODO] Persist and apply appearance preferences immediately on startup without flashing defaults
+- [TODO] **UI/UX Mockups & Approval Gate:** Create standalone preview/design UI files first (dark & light themes, `regular` vs. `liquid-glass` surface modes, modernized toolbar/sidebar/table/inspector/modal styling, and sample font presets) for user review and approval before modifying production components in `src/`
+- [TODO] Extend `AppSettings` and `src/styles/tokens.css` with configurable theme (`dark` / `light` / `system`), surface style (`regular` / `liquid-glass`), accent color, and row selection highlight tokens (with high-contrast fallbacks and subtle translucency/blur/border depth for Liquid Glass)
+- [TODO] Add font family selector (e.g., `System UI`, `Segoe UI`, `Inter`, `JetBrains Mono` / monospace option), font size / UI scale controls, and table row density (`compact` / `comfortable`) controls in `SettingsModal` (live preview while adjusting)
+- [TODO] Apply a modernized, cohesive desktop utility refresh across `AppShell`, `TitleToolbar`, `CategorySidebar`, `DownloadTable`, `SegmentInspector`, `StatusBar`, and all modals (including `BatchGrabberModal` and `BrowserIntegrationSection`) honoring both `regular` and `liquid-glass` styles
+- [TODO] Persist and apply theme, surface style, accent color, font family, font size, and density immediately on startup without flashing defaults (including following OS `prefers-color-scheme` changes live when set to `system`)
 - [TODO] Add `Pause All` / `Resume All` toolbar actions and SHA-256 `Verifying` status indicator in `DownloadRow`
 - [TODO] Resolve remaining non-blocking UI polish items from `docs/OPEN_ISSUES.md` (semantic status tokens in `DownloadCompleteModal` / `SegmentInspector`, hide native number spinners, `formatError` reuse, `select-text` on copyable fields, `SettingsModal` reset guard, `formatEta` rounding, `clipboardUrl` deferral, optional per-download `speedLimitBps` control)
 
-**Acceptance Criteria:** All appearance controls update the workbench live, persist across restarts, maintain legible contrast across dark/light themes, and cover all dialogs including the Phase 5 batch link grabber.
+**Acceptance Criteria:** Standalone UI/UX mockup files are reviewed and approved before production edits; all appearance controls (`dark`/`light`/`system`, `regular`/`liquid-glass`, accent color, font family, font size, density) update the workbench live, persist across restarts without default flash, maintain legible contrast across dark/light and Liquid Glass surfaces, and cover all dialogs including the Phase 5 batch link grabber.
