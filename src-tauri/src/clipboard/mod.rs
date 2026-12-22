@@ -9,13 +9,27 @@ pub const CLIPBOARD_URL_EVENT: &str = "clipboard://url-detected";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 const DOWNLOADABLE_EXTENSIONS: &[&str] = &[
-    "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "iso", "exe", "msi", "msix", "dmg", "appimage",
-    "deb", "rpm", "mp4", "mkv", "webm", "avi", "mov", "flv", "mp3", "flac", "wav", "aac", "ogg",
-    "m4a", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "bin", "apk",
+    "zip", "rar", "7z", "7zip", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "zst", "iso",
+    "img", "cab", "exe", "msi", "msix", "dmg", "pkg", "run", "appimage", "deb", "rpm", "apk",
+    "xapk", "ipa", "jar", "whl", "nupkg", "vsix", "crx", "mp4", "mkv", "webm", "avi", "mov",
+    "flv", "wmv", "m4v", "3gp", "ts", "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma",
+    "aiff", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub", "mobi", "csv",
+    "json", "xml", "torrent", "bin",
 ];
 
+const DOWNLOAD_QUERY_FLAG_KEYS: &[&str] = &["download", "dl"];
+const DOWNLOAD_QUERY_TRUE_VALUES: &[&str] = &["1", "true", "yes"];
+
+fn has_downloadable_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    DOWNLOADABLE_EXTENSIONS.contains(&lower.as_str())
+}
+
 /// Returns the trimmed URL when `text` is a single-line http(s) URL pointing to a
-/// recognizable downloadable file extension.
+/// recognizable downloadable file extension or explicit download query hint.
 pub fn extract_downloadable_url(text: &str) -> Option<String> {
     let trimmed = text.trim();
     let is_single_line = !trimmed.is_empty() && !trimmed.contains(['\n', '\r']);
@@ -29,11 +43,19 @@ pub fn extract_downloadable_url(text: &str) -> Option<String> {
         return None;
     }
 
-    let last_segment = parsed.path_segments()?.next_back()?;
-    let ext = last_segment
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())?;
-    if !DOWNLOADABLE_EXTENSIONS.contains(&ext.as_str()) {
+    let path_has_ext = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .is_some_and(has_downloadable_extension);
+    let query_hints_download = parsed.query_pairs().any(|(key, val)| {
+        let lower_key = key.to_ascii_lowercase();
+        let lower_val = val.to_ascii_lowercase();
+        let is_flag = DOWNLOAD_QUERY_FLAG_KEYS.contains(&lower_key.as_str())
+            && DOWNLOAD_QUERY_TRUE_VALUES.contains(&lower_val.as_str());
+        is_flag || has_downloadable_extension(&val)
+    });
+
+    if !path_has_ext && !query_hints_download {
         return None;
     }
 
@@ -128,9 +150,11 @@ pub fn spawn_clipboard_watcher(app: AppHandle, state: Arc<AppState>) {
             }
 
             let Some(text) = platform::read_clipboard_text() else {
+                last_emitted = None;
                 continue;
             };
             let Some(url) = extract_downloadable_url(&text) else {
+                last_emitted = None;
                 continue;
             };
             if last_emitted.as_deref() == Some(url.as_str()) {
@@ -156,6 +180,14 @@ mod tests {
         assert_eq!(
             extract_downloadable_url("http://example.com/ubuntu.ISO"),
             Some("http://example.com/ubuntu.ISO".to_string())
+        );
+        assert_eq!(
+            extract_downloadable_url("https://example.com/export?dl=1"),
+            Some("https://example.com/export?dl=1".to_string())
+        );
+        assert_eq!(
+            extract_downloadable_url("https://example.com/get?file=report.pdf"),
+            Some("https://example.com/get?file=report.pdf".to_string())
         );
         assert_eq!(extract_downloadable_url("https://example.com/article"), None);
         assert_eq!(extract_downloadable_url("ftp://example.com/app.zip"), None);

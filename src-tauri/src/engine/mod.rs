@@ -2,14 +2,15 @@ pub mod checksum;
 pub mod host_queue;
 pub mod limiter;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE, RETRY_AFTER,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
@@ -32,12 +33,67 @@ const DB_CHECKPOINT_TICKS: u32 = 10;
 const MAX_SEGMENT_RETRIES: u32 = 5;
 const MAX_RATE_LIMIT_RETRIES: u32 = 10;
 
+const ALLOWED_REQUEST_HEADERS: &[&str] = &[
+    "referer",
+    "user-agent",
+    "cookie",
+    "accept",
+    "accept-language",
+    "origin",
+    "authorization",
+];
+
 pub struct ProbeResult {
+    pub final_url: Option<String>,
     pub total_bytes: Option<u64>,
     pub supports_ranges: bool,
     pub suggested_filename: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub suggested_referer: Option<String>,
+}
+
+/// Filters caller-supplied HTTP headers down to safe browser-download headers,
+/// stripping hop-by-hop/framing overrides and invalid CR/LF header values.
+pub fn sanitize_request_headers(
+    raw: Option<&HashMap<String, String>>,
+) -> Option<HashMap<String, String>> {
+    let map = raw?;
+    let mut cleaned = HashMap::new();
+    for (k, v) in map {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let is_allowed = ALLOWED_REQUEST_HEADERS.contains(&key.as_str());
+        let is_safe_val = !val.is_empty() && !val.contains(['\r', '\n', '\0']);
+        if is_allowed && is_safe_val && HeaderValue::from_str(val).is_ok() {
+            cleaned.insert(key, val.to_string());
+        }
+    }
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn build_header_map(headers: Option<&HashMap<String, String>>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    if let Some(entries) = headers {
+        for (k, v) in entries {
+            let key = k.trim().to_ascii_lowercase();
+            if !ALLOWED_REQUEST_HEADERS.contains(&key.as_str()) {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                map.insert(name, val);
+            }
+        }
+    }
+    map
+}
+
+fn resolved_final_url(original_url: &str, response_url: &reqwest::Url) -> Option<String> {
+    let final_str = response_url.as_str();
+    (!final_str.is_empty() && final_str != original_url).then(|| final_str.to_string())
 }
 
 fn header_trimmed(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -83,12 +139,99 @@ fn remote_resource_changed(task: &DownloadTask, probe: &ProbeResult) -> bool {
     false
 }
 
+fn same_origin_referer(url_str: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url_str).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}/")),
+        None => Some(format!("{scheme}://{host}/")),
+    }
+}
+
+fn is_cloudflare_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
+}
+
+fn format_probe_http_error(resp: &reqwest::Response) -> String {
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN && is_cloudflare_challenge(resp.headers()) {
+        return "Blocked by a browser security challenge (Cloudflare HTTP 403). Open the page in your browser, complete the verification there, and start the actual file download.".to_string();
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return "Server returned HTTP 403 Forbidden (site may require browser cookies/session or block automated requests — try downloading via the KinetixDM browser extension)".to_string();
+    }
+    format!("Server returned HTTP {status}")
+}
+
+fn probe_result_from_response(
+    original_url: &str,
+    resp: &reqwest::Response,
+    supports_ranges: bool,
+    head_filename: Option<String>,
+    head_etag: Option<String>,
+    head_last_modified: Option<String>,
+    head_final_url: Option<String>,
+    suggested_referer: Option<String>,
+) -> ProbeResult {
+    let final_url = resolved_final_url(original_url, resp.url()).or(head_final_url);
+    let suggested_filename = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+        .or(head_filename);
+    let etag = header_trimmed(resp.headers(), ETAG).or(head_etag);
+    let last_modified = header_trimmed(resp.headers(), LAST_MODIFIED).or(head_last_modified);
+
+    let total_bytes = if supports_ranges {
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split('/').nth(1))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+    } else {
+        resp.headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+
+    ProbeResult {
+        final_url,
+        total_bytes,
+        supports_ranges,
+        suggested_filename,
+        etag,
+        last_modified,
+        suggested_referer,
+    }
+}
+
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResult, String> {
+    probe_url_with_headers(client, url, None).await
+}
+
+pub async fn probe_url_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    request_headers: Option<&HashMap<String, String>>,
+) -> Result<ProbeResult, String> {
+    let extra_headers = build_header_map(request_headers);
+    let has_referer = extra_headers.contains_key(reqwest::header::REFERER);
     let mut head_filename = None;
     let mut head_etag = None;
     let mut head_last_modified = None;
-    if let Ok(resp) = client.head(url).send().await {
+    let mut head_final_url = None;
+    if let Ok(resp) = client.head(url).headers(extra_headers.clone()).send().await {
         if resp.status().is_success() {
+            head_final_url = resolved_final_url(url, resp.url());
             head_filename = resp
                 .headers()
                 .get(CONTENT_DISPOSITION)
@@ -109,65 +252,105 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<ProbeResul
                 .unwrap_or(false);
             if total_bytes.is_some() {
                 return Ok(ProbeResult {
+                    final_url: head_final_url,
                     total_bytes,
                     supports_ranges,
                     suggested_filename: head_filename,
                     etag: head_etag,
                     last_modified: head_last_modified,
+                    suggested_referer: None,
                 });
             }
         }
     }
 
-    let resp = client
+    let mut resp = client
         .get(url)
+        .headers(extra_headers.clone())
         .header(RANGE, "bytes=0-0")
         .send()
         .await
         .map_err(|e| format!("Failed to reach URL: {e}"))?;
 
-    let get_filename = resp
-        .headers()
-        .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_disposition_filename)
-        .or(head_filename);
-    let etag = header_trimmed(resp.headers(), ETAG).or(head_etag);
-    let last_modified = header_trimmed(resp.headers(), LAST_MODIFIED).or(head_last_modified);
+    let mut used_referer: Option<String> = None;
+
+    // Some CDNs return 403 without a same-origin Referer header on direct links.
+    // Skip retries when the server explicitly returns a browser challenge.
+    let is_challenge = is_cloudflare_challenge(resp.headers());
+    let should_retry_with_referer =
+        resp.status() == reqwest::StatusCode::FORBIDDEN && !has_referer && !is_challenge;
+    if should_retry_with_referer {
+        if let Some(referer) = same_origin_referer(url) {
+            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+                let mut retry_headers = extra_headers.clone();
+                retry_headers.insert(reqwest::header::REFERER, ref_val);
+                if let Ok(retry_resp) = client
+                    .get(url)
+                    .headers(retry_headers.clone())
+                    .header(RANGE, "bytes=0-0")
+                    .send()
+                    .await
+                {
+                    let is_better = retry_resp.status().is_success()
+                        || retry_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                        || retry_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE;
+                    if is_better {
+                        used_referer = Some(referer);
+                        resp = retry_resp;
+                    } else if let Ok(plain_resp) =
+                        client.get(url).headers(retry_headers).send().await
+                    {
+                        if plain_resp.status().is_success() {
+                            used_referer = Some(referer);
+                            resp = plain_resp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Some servers reject Range: bytes=0-0 with 403 or 416 (e.g., 0-byte files) on valid GET URLs.
+    let should_retry_plain_get = !is_challenge
+        && matches!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    if should_retry_plain_get {
+        if let Ok(plain_resp) = client.get(url).headers(extra_headers).send().await {
+            if plain_resp.status().is_success() {
+                resp = plain_resp;
+            }
+        }
+    }
 
     if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let total_bytes = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split('/').nth(1))
-            .and_then(|n| n.parse::<u64>().ok());
-        return Ok(ProbeResult {
-            total_bytes,
-            supports_ranges: true,
-            suggested_filename: get_filename,
-            etag,
-            last_modified,
-        });
+        return Ok(probe_result_from_response(
+            url,
+            &resp,
+            true,
+            head_filename,
+            head_etag,
+            head_last_modified,
+            head_final_url,
+            used_referer,
+        ));
     }
 
     if !resp.status().is_success() {
-        return Err(format!("Server returned HTTP {}", resp.status()));
+        return Err(format_probe_http_error(&resp));
     }
 
-    let total_bytes = resp
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    Ok(ProbeResult {
-        total_bytes,
-        supports_ranges: false,
-        suggested_filename: get_filename,
-        etag,
-        last_modified,
-    })
+    Ok(probe_result_from_response(
+        url,
+        &resp,
+        false,
+        head_filename,
+        head_etag,
+        head_last_modified,
+        head_final_url,
+        used_referer,
+    ))
 }
 
 pub fn build_segments(total_bytes: Option<u64>, connections: usize, supports_ranges: bool) -> Vec<SegmentProgress> {
@@ -362,6 +545,7 @@ fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
         .requested_connections
         .unwrap_or(task.connections)
         .clamp(1, 16);
+    task.final_url = probe.final_url;
     task.total_bytes = probe.total_bytes;
     task.supports_ranges = probe.supports_ranges;
     task.etag = probe.etag;
@@ -375,9 +559,10 @@ fn apply_reprobe_reset(task: &mut DownloadTask, probe: ProbeResult) {
 async fn probe_url_cancellable(
     client: &reqwest::Client,
     url: &str,
+    request_headers: Option<&HashMap<String, String>>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<Result<ProbeResult, String>> {
-    let probe_fut = probe_url(client, url);
+    let probe_fut = probe_url_with_headers(client, url, request_headers);
     tokio::pin!(probe_fut);
     loop {
         if *cancel_rx.borrow() {
@@ -426,6 +611,7 @@ async fn run_download_with_control(
                         part_file_path(&task.save_dir, &task.filename),
                         total,
                         task.url.clone(),
+                        task.request_headers.clone(),
                         task.etag.is_some() || task.last_modified.is_some(),
                     )
                 })
@@ -435,10 +621,10 @@ async fn run_download_with_control(
         };
 
         let (part_valid, changed_probe) = match resume_meta {
-            Some((part_path, total, url, has_validator)) => {
+            Some((part_path, total, url, headers, has_validator)) => {
                 let valid_file = is_part_file_valid_for_resume(&part_path, total).await;
                 if valid_file && has_validator {
-                    match probe_url_cancellable(&state.client, &url, &mut cancel_rx).await {
+                    match probe_url_cancellable(&state.client, &url, headers.as_ref(), &mut cancel_rx).await {
                         Some(probe_res) => (true, probe_res.ok()),
                         None => (true, None),
                     }
@@ -467,6 +653,8 @@ async fn run_download_with_control(
             } else if let Some(probe) = changed_probe {
                 if remote_resource_changed(task, &probe) {
                     apply_reprobe_reset(task, probe);
+                } else if probe.final_url.is_some() {
+                    task.final_url = probe.final_url;
                 }
             }
 
@@ -502,19 +690,31 @@ async fn run_download_with_control(
             Ok(TransferOutcome::Cancelled) => break RunOutcome::Paused,
             Ok(TransferOutcome::ResourceChanged) if !restarted_on_change => {
                 restarted_on_change = true;
-                match probe_url_cancellable(&state.client, &task_snapshot.url, &mut cancel_rx).await {
+                match probe_url_cancellable(
+                    &state.client,
+                    &task_snapshot.url,
+                    task_snapshot.request_headers.as_ref(),
+                    &mut cancel_rx,
+                )
+                .await
+                {
                     Some(Ok(probe)) => {
                         let mut tasks = state.tasks.write().await;
-                        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
-                            apply_reprobe_reset(task, probe);
+                        if state.is_current_run(&id, run_id) {
+                            if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                                apply_reprobe_reset(task, probe);
+                            }
                         }
                     }
                     Some(Err(_)) => {
                         let mut tasks = state.tasks.write().await;
-                        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
-                            reset_task_progress(task);
-                            task.etag = None;
-                            task.last_modified = None;
+                        if state.is_current_run(&id, run_id) {
+                            if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                                reset_task_progress(task);
+                                task.etag = None;
+                                task.last_modified = None;
+                                task.final_url = None;
+                            }
                         }
                     }
                     None => break RunOutcome::Paused,
@@ -911,10 +1111,12 @@ async fn execute_transfer(
     });
 
     let (abort_tx, abort_rx) = watch::channel(false);
+    let effective_url = task.effective_url().to_string();
+    let request_headers = task.request_headers.clone();
     let task_host_queue =
         state
             .host_queues
-            .register_task(&task.url, &task.id, task.connections.max(1));
+            .register_task(&effective_url, &task.id, task.connections.max(1));
     let queue = task_host_queue.queue();
     let supports_ranges = supports_ranged_resume(task);
     let if_range = if supports_ranges {
@@ -937,7 +1139,8 @@ async fn execute_transfer(
         }
         let client = state.client.clone();
         let task_id_clone = task.id.clone();
-        let url = task.url.clone();
+        let url = effective_url.clone();
+        let request_headers_clone = request_headers.clone();
         let progress_ref = Arc::clone(&progress);
         let file_ref = Arc::clone(&shared_file);
         let mut current_seg = seg.clone();
@@ -954,6 +1157,7 @@ async fn execute_transfer(
                     task_id_clone.clone(),
                     client.clone(),
                     url.clone(),
+                    request_headers_clone.clone(),
                     Arc::clone(&progress_ref),
                     Arc::clone(&file_ref),
                     current_seg,
@@ -1119,6 +1323,7 @@ async fn download_segment(
     task_id: String,
     client: reqwest::Client,
     url: String,
+    request_headers: Option<HashMap<String, String>>,
     progress: Arc<TransferProgress>,
     file: Arc<PositionalFile>,
     seg: SegmentProgress,
@@ -1150,6 +1355,7 @@ async fn download_segment(
         let result = attempt_segment_transfer(
             &client,
             &url,
+            request_headers.as_ref(),
             &progress,
             &file,
             &seg,
@@ -1221,6 +1427,7 @@ async fn download_segment(
 async fn attempt_segment_transfer(
     client: &reqwest::Client,
     url: &str,
+    request_headers: Option<&HashMap<String, String>>,
     progress: &TransferProgress,
     file: &Arc<PositionalFile>,
     seg: &SegmentProgress,
@@ -1238,6 +1445,10 @@ async fn attempt_segment_transfer(
     write_buf.clear();
 
     let mut req = client.get(url);
+    let extra_headers = build_header_map(request_headers);
+    if !extra_headers.is_empty() {
+        req = req.headers(extra_headers);
+    }
     let request_end_byte = if supports_ranges {
         let end_byte = progress.segment_end_byte(seg.index).unwrap_or(seg.end_byte);
         if *current_offset > end_byte {
@@ -1852,6 +2063,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-1".to_string(),
             url: "https://example.com/file.bin".to_string(),
+            final_url: None,
             filename: "file.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Documents,
@@ -1865,6 +2077,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments,
             etag: None,
             last_modified: None,
@@ -1911,6 +2124,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-nonrange".to_string(),
             url: "https://example.com/file.bin".to_string(),
+            final_url: None,
             filename: "file.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Documents,
@@ -1924,6 +2138,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2002,6 +2217,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-atomics".to_string(),
             url: "https://example.com/file.bin".to_string(),
+            final_url: None,
             filename: "file.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Documents,
@@ -2015,6 +2231,7 @@ mod tests {
             requested_connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2100,6 +2317,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-reprobe".to_string(),
             url: "https://example.com/file.bin".to_string(),
+            final_url: None,
             filename: "file.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Documents,
@@ -2113,6 +2331,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: build_segments(Some(2 * 1024 * 1024), 8, true),
             etag: Some("\"v1\"".to_string()),
             last_modified: None,
@@ -2123,11 +2342,13 @@ mod tests {
         apply_reprobe_reset(
             &mut task,
             ProbeResult {
+                final_url: None,
                 total_bytes: Some(2 * 1024 * 1024),
                 supports_ranges: false,
                 suggested_filename: None,
                 etag: Some("\"v2\"".to_string()),
                 last_modified: None,
+                suggested_referer: None,
             },
         );
         assert_eq!(task.connections, 1);
@@ -2137,11 +2358,13 @@ mod tests {
         apply_reprobe_reset(
             &mut task,
             ProbeResult {
+                final_url: None,
                 total_bytes: Some(2 * 1024 * 1024),
                 supports_ranges: true,
                 suggested_filename: None,
                 etag: Some("\"v3\"".to_string()),
                 last_modified: None,
+                suggested_referer: None,
             },
         );
         assert_eq!(task.connections, 8);
@@ -2216,6 +2439,7 @@ mod tests {
         let base_task = DownloadTask {
             id: "dl-outcome".to_string(),
             url: "https://example.com/archive.zip".to_string(),
+            final_url: None,
             filename: "archive.zip".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -2229,6 +2453,7 @@ mod tests {
             requested_connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments,
             etag: None,
             last_modified: None,
@@ -2288,6 +2513,7 @@ mod tests {
         let task = DownloadTask {
             id: "dl-cancel".to_string(),
             url: "http://127.0.0.1:9/unreachable.bin".to_string(),
+            final_url: None,
             filename: "unreachable.bin".to_string(),
             save_dir: temp_dir.to_string_lossy().to_string(),
             category: FileCategory::Documents,
@@ -2301,6 +2527,7 @@ mod tests {
             requested_connections: Some(1),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: build_segments(Some(1024), 1, true),
             etag: None,
             last_modified: None,
@@ -2367,6 +2594,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-steal".to_string(),
             url: "https://example.com/file.bin".to_string(),
+            final_url: None,
             filename: "file.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -2380,6 +2608,7 @@ mod tests {
             requested_connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: build_segments(Some(total), 2, true),
             etag: None,
             last_modified: None,
@@ -2436,11 +2665,48 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_request_headers_keeps_allowed_and_strips_overrides() {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("Referer".to_string(), "https://site.example/page".to_string());
+        raw.insert("Cookie".to_string(), "sid=abc123".to_string());
+        raw.insert("User-Agent".to_string(), "Mozilla/5.0".to_string());
+        raw.insert("Host".to_string(), "evil.example".to_string());
+        raw.insert("Range".to_string(), "bytes=0-1".to_string());
+        raw.insert("Authorization".to_string(), "bad\r\nInjected: 1".to_string());
+
+        let cleaned = super::sanitize_request_headers(Some(&raw)).unwrap();
+        assert_eq!(cleaned.get("referer").map(String::as_str), Some("https://site.example/page"));
+        assert_eq!(cleaned.get("cookie").map(String::as_str), Some("sid=abc123"));
+        assert_eq!(cleaned.get("user-agent").map(String::as_str), Some("Mozilla/5.0"));
+        assert!(!cleaned.contains_key("host"));
+        assert!(!cleaned.contains_key("range"));
+        assert!(!cleaned.contains_key("authorization"));
+    }
+
+    #[test]
+    fn same_origin_referer_and_challenge_detection_are_well_formed() {
+        assert_eq!(
+            super::same_origin_referer("https://cdn.example.com/path/file.zip?x=1").as_deref(),
+            Some("https://cdn.example.com/")
+        );
+        assert_eq!(
+            super::same_origin_referer("http://127.0.0.1:8080/a.bin").as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        assert!(super::is_cloudflare_challenge(&headers));
+        headers.insert("cf-mitigated", HeaderValue::from_static("none"));
+        assert!(!super::is_cloudflare_challenge(&headers));
+    }
+
+    #[test]
     fn work_stealing_skips_segments_smaller_than_threshold() {
         let total = MIN_STEAL_SPLIT_BYTES;
         let task = DownloadTask {
             id: "dl-small".to_string(),
             url: "https://example.com/small.bin".to_string(),
+            final_url: None,
             filename: "small.bin".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -2454,6 +2720,7 @@ mod tests {
             requested_connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: build_segments(Some(total), 2, true),
             etag: None,
             last_modified: None,

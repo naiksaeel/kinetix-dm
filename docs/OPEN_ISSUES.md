@@ -51,7 +51,7 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `platform::read_clipboard_text` runs on the Tokio worker thread instead of `spawn_blocking` and caps reads by `MAX_UTF16_UNITS` without checking `GlobalSize(handle)`.
   - Tray **Exit** calls `app.exit(0)` immediately without pausing/flushing active workers' latest `.part` progress to SQLite (up to 1.5 s since the last checkpoint).
   - `recreate_main_window` silently discards `WebviewWindowBuilder::from_config`/`.build()` errors instead of logging them, and `toggle_main_window` hides/destroys a visible-but-unfocused window on first tray click instead of bringing it to front.
-  - `spawn_clipboard_watcher` never clears `last_emitted` when non-download text is copied, so copying URL A → cancelling → copying plain text → copying URL A again suppresses re-detection.
+  - `spawn_clipboard_watcher` now clears `last_emitted` when non-download text or empty/non-text content is copied (re-detecting URL A after plain text).
 
 - `[TODO]` **Add verification status feedback & expose `Pause All` / `Resume All` in UI (`src/components/downloads/DownloadRow.tsx`, `src-tauri/src/commands/downloads.rs`)**
   - On multi-GB downloads with `sha256_expected`, the UI shows `100%` / `Downloading` at `0 B/s` while `verify_file_sha256` hashes `.part` on disk; consider showing a `Verifying` indicator.
@@ -59,6 +59,31 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
 
 - `[TODO]` **Update stale atomic-progress comment & test name after work-stealing refactor (`src-tauri/src/engine/mod.rs`)**
   - The ticker comment (`reading lock-free atomics`) and test name `transfer_progress_atomics_sync_to_task_accurately` predate the switch to mutex-coordinated `SegmentCoord` work-stealing.
+
+- `[TODO]` **`download_segment` calls `queue.on_segment_completed()` on cancel, abort, and rate-limit exit (`src-tauri/src/engine/mod.rs`)**
+  - `attempt_segment_transfer` returns `Ok(AttemptOutcome::Completed)` when exiting early due to `cancel_rx`, `abort_rx`, or `!rate_allowed`, so `download_segment` still calls `queue.on_segment_completed()` and can prematurely raise the host's `max_concurrent` after a `429` cooldown.
+
+- `[TODO]` **`TransferProgress::apply_to_task` does not sync `task.connections` after work-stealing (`src-tauri/src/engine/mod.rs`)**
+  - When `try_steal_segment` appends a new segment to `task.segments`, `apply_to_task` leaves `task.connections` at the original count, so `SegmentInspector` and `DownloadCompleteModal` can display fewer connections than segment bars after a steal or resume.
+
+- `[TODO]` **`HostQueueRegistry` and `ConnectionQueue` retention / single-connection yield polish (`src-tauri/src/engine/host_queue.rs`)**
+  - `HostQueueRegistry::queues` never evicts idle host queues once all tasks for a host finish (minor unbounded map growth over long sessions).
+  - If `unregister_task` ever ran while `in_flight > 0` (e.g., a task panic before joining handles), `release()` never removes the unregistered entry from `active_tasks`, skewing `active_count`/`ceil_share`.
+  - `try_begin_yield` yields down to `ceil_share` even when a waiting peer only needs fewer slots (e.g., a 1-connection peer causes an 8-connection task to yield 4 permits instead of 1).
+
+- `[TODO]` **`FileCategory::from_filename` misclassifies extensionless filenames (`src-tauri/src/models/mod.rs`)**
+  - `name.rsplit('.').next()` returns the entire filename when there is no dot, so extensionless files named `zip`, `mp4`, or `iso` get miscategorized instead of defaulting to `Documents`; use `rsplit_once('.')`.
+
+- `[TODO]` **`probe_url` `416` edge case on 0-byte files without `HEAD` and missing `abort_rx` loop-top check (`src-tauri/src/engine/mod.rs`)**
+  - `[DONE]` If `HEAD` fails (e.g., `405 Method Not Allowed`) on a 0-byte file, `probe_url_with_headers` now retries plain `GET` without `Range` when `GET Range: bytes=0-0` returns `HTTP 416` (or `403`).
+  - Add an explicit `if *abort_rx.borrow()` check alongside `cancel_rx` at the top of the `stream.next()` loop in `attempt_segment_transfer`.
+
+- `[TODO]` **Silent file-delete failures and path normalization in `commands/downloads.rs` (`src-tauri/src/commands/downloads.rs`)**
+  - `remove_download_by_id` returns `Ok(())` even if `wait_for_task_shutdown` hits its 5 s timeout or `remove_file_with_retry` fails all 10 retries (e.g., file locked by another process), leaving no warning that the file remains on disk.
+  - `allocate_unique_filename` compares `t.save_dir.eq_ignore_ascii_case(save_dir)` without normalizing trailing slashes or mixed separators (`/` vs `\`).
+
+- `[DONE]` **Configure a WebView2 Content Security Policy (`src-tauri/tauri.conf.json`)**
+  - Set `app.security.csp` to a restrictive policy (`default-src 'self'`, `script-src 'self'`, `connect-src 'self' ipc: http://ipc.localhost`, `object-src 'none'`, `frame-ancestors 'none'`, `form-action 'self'`, allowing inline styles for Radix/React progress bars).
 
 ---
 
@@ -88,6 +113,17 @@ Status tags: `[DONE]` | `[IN PROGRESS]` | `[TODO]`
   - `formatBytes(0.5)` (and `formatSpeed` for stalling downloads with `0 < speedBps < 1`) computes unit index `-1`, returning `"NaN undefined"` / `"NaN undefined/s"`; clamp the computed index with `Math.max(0, ...)`.
   - `parse_content_disposition_filename` splits on `;` without respecting quotes, truncating filenames containing semicolons (e.g., `filename="a;b.zip"`).
   - `sanitize_filename` checks Windows reserved device names (`CON`, `NUL`, etc.) against `split_filename_stem_ext` (last dot) instead of the prefix before the first dot (e.g., `CON.tar.gz`).
+
+- `[TODO]` **Expose per-download `speedLimitBps` control and guard `SettingsModal` resets (`src/components/modals/AddDownloadModal.tsx`, `src/components/modals/SettingsModal.tsx`)**
+  - `AddDownloadRequest.speedLimitBps` is supported end-to-end by Rust (`limiter.rs`, `sqlite.rs`, `engine/mod.rs`), but `AddDownloadModal` has no input for a per-download speed limit and no UI displays it.
+  - `SettingsModal`'s `useEffect([open, settings])` resets in-progress edits whenever `settings` changes while open (unlike `AddDownloadModal`, which gates initialization on the `open: false -> true` transition via `wasOpenRef`).
+
+- `[TODO]` **Allow selecting/copying URLs, filenames, and errors, and fix `formatEta(59.4)` (`src/styles/tokens.css`, `src/utils/format.ts`)**
+  - Global `user-select: none;` on `html, body, #root` prevents copying URLs, filenames, destination paths, or error messages from `SegmentInspector`, `DownloadCompleteModal`, and `ErrorBanner`; add `select-text` on read-only copyable fields.
+  - `formatEta(59.4)` computes `Math.ceil(59.4)` and returns `"60s"` instead of `"1m 0s"`.
+
+- `[TODO]` **Defer or drop `clipboardUrl` arriving while another modal is open (`src/App.tsx`, `src/hooks/useDownloadsWorkbench.ts`)**
+  - A `clipboard://url-detected` event arriving while `SettingsModal`, `RemoveDownloadModal`, or `DownloadCompleteModal` is open stays buffered in `clipboardUrl`, causing `AddDownloadModal` to pop up immediately after the user closes that modal.
 
 ---
 

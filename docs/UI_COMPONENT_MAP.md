@@ -41,6 +41,7 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/utils/downloadFilters.ts](../src/utils/downloadFilters.ts) | Task Helpers | `upsertTask`, `computeFilterCounts`, `filterTasks`, `computeTotalSpeedBps` |
 | [src/utils/keyboardShortcuts.ts](../src/utils/keyboardShortcuts.ts) | Shortcut Helpers | `resolveWorkbenchShortcut`, `isAddUrlShortcut` for global workbench keys |
 | [src/utils/settingsForm.ts](../src/utils/settingsForm.ts) | Settings Helpers | `createSettingsFormValues`, `parseSettingsForm`, `parseSpeedLimitBps` |
+| [src/utils/batchLinks.ts](../src/utils/batchLinks.ts) | Batch Grabber Helpers | `normalizeBatchLinks`, `filterBatchLinks`, `buildBatchDownloadRequests` |
 | [src/hooks/useDownloadsWorkbench.ts](../src/hooks/useDownloadsWorkbench.ts) | Workbench Hook | Tauri IPC state, progress subscription, completion queue, and action handlers |
 | [src/hooks/useWorkbenchShortcuts.ts](../src/hooks/useWorkbenchShortcuts.ts) | Shortcut Hook | Global `window` keydown listener & modal/selection shortcut dispatch |
 | [src/services/tauriApi.ts](../src/services/tauriApi.ts) | IPC Client | Typed wrappers around `@tauri-apps/api/core` |
@@ -53,6 +54,8 @@ This document maps every frontend module, visual zone, and interaction pattern s
 | [src/components/downloads/DownloadRow.tsx](../src/components/downloads/DownloadRow.tsx) | `DownloadRow` | Row `Progress`, `Badge`, `ContextMenu`, speed, ETA |
 | [src/components/downloads/SegmentInspector.tsx](../src/components/downloads/SegmentInspector.tsx) | `SegmentInspector` | Multi-segment `Progress` grid & selected download metadata |
 | [src/components/modals/AddDownloadModal.tsx](../src/components/modals/AddDownloadModal.tsx) | `AddDownloadModal` | `Dialog` form for URL, save path, filename, connection count |
+| [src/components/modals/BatchGrabberModal.tsx](../src/components/modals/BatchGrabberModal.tsx) | `BatchGrabberModal` | `Dialog` for selecting, filtering, and queueing multi-link browser grabs |
+| [src/components/modals/BrowserIntegrationSection.tsx](../src/components/modals/BrowserIntegrationSection.tsx) | `BrowserIntegrationSection` | Chrome/Edge Native Messaging host status & `HKCU` registration controls |
 | [src/components/modals/DownloadCompleteModal.tsx](../src/components/modals/DownloadCompleteModal.tsx) | `DownloadCompleteModal` | `Dialog` summary when a download completes with clickable destination folder |
 | [src/components/modals/RemoveDownloadModal.tsx](../src/components/modals/RemoveDownloadModal.tsx) | `RemoveDownloadModal` | `Dialog` confirmation to remove a download and optionally delete its disk/part file |
 | [src/components/modals/SettingsModal.tsx](../src/components/modals/SettingsModal.tsx) | `SettingsModal` | `Dialog` + `Switch` controls for concurrency, connections, tray/clipboard |

@@ -3,6 +3,8 @@ import { DEFAULT_SETTINGS, tauriApi } from "@/services/tauriApi";
 import type {
   AddDownloadRequest,
   AppSettings,
+  BrowserBatchPayload,
+  BrowserDownloadPayload,
   DownloadTask,
 } from "@/types/download";
 import {
@@ -17,6 +19,10 @@ export function useDownloadsWorkbench() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [completedQueue, setCompletedQueue] = useState<DownloadTask[]>([]);
   const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
+  const [browserDownloadQueue, setBrowserDownloadQueue] = useState<
+    BrowserDownloadPayload[]
+  >([]);
+  const [batchPayload, setBatchPayload] = useState<BrowserBatchPayload | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenCompletedRef = useRef<Set<string>>(new Set());
   const removedIdsRef = useRef<Set<string>>(new Set());
@@ -93,10 +99,55 @@ export function useDownloadsWorkbench() {
         if (active) setActionError(formatError(err));
       });
 
+    let unlistenBrowserDownload: (() => void) | undefined;
+    void tauriApi
+      .takePendingBrowserDownloads()
+      .then((pending) => {
+        if (active && pending.length > 0) {
+          setBrowserDownloadQueue((prev) => [...prev, ...pending]);
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
+    void tauriApi
+      .onBrowserDownloadRequest((payload) => {
+        if (active) setBrowserDownloadQueue((prev) => [...prev, payload]);
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenBrowserDownload = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
+    let unlistenBatch: (() => void) | undefined;
+    void tauriApi
+      .onBrowserBatchLinks((payload) => {
+        if (active) setBatchPayload(payload);
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenBatch = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        if (active) setActionError(formatError(err));
+      });
+
     return () => {
       active = false;
       unlisten?.();
       unlistenClipboard?.();
+      unlistenBrowserDownload?.();
+      unlistenBatch?.();
     };
   }, []);
 
@@ -115,6 +166,23 @@ export function useDownloadsWorkbench() {
     setActionError(null);
     setTasks((prev) => upsertTask(prev, created, false));
     return created;
+  }
+
+  async function addBatchDownloads(requests: AddDownloadRequest[]): Promise<void> {
+    setActionError(null);
+    const errors: string[] = [];
+    for (const req of requests) {
+      try {
+        await addDownload(req);
+      } catch (err) {
+        errors.push(`${req.url}: ${formatError(err)}`);
+      }
+    }
+    if (errors.length > 0) {
+      setActionError(
+        `Added ${requests.length - errors.length}/${requests.length} links. Failed: ${errors[0]}`,
+      );
+    }
   }
 
   async function pauseById(id: string) {
@@ -158,10 +226,15 @@ export function useDownloadsWorkbench() {
     completedQueue,
     clipboardUrl,
     clearClipboardUrl: () => setClipboardUrl(null),
+    browserDownloadQueue,
+    shiftBrowserDownload: () => setBrowserDownloadQueue((prev) => prev.slice(1)),
+    batchPayload,
+    clearBatchPayload: () => setBatchPayload(null),
     actionError,
     dismissError: () => setActionError(null),
     shiftCompleted: () => setCompletedQueue((prev) => prev.slice(1)),
     addDownload,
+    addBatchDownloads,
     pauseById,
     resumeById,
     openFolder,

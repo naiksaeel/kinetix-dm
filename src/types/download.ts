@@ -34,6 +34,7 @@ export interface SegmentProgress {
 export interface DownloadTask {
   id: string;
   url: string;
+  finalUrl?: string | null;
   filename: string;
   saveDir: string;
   category: Exclude<FileCategory, "all">;
@@ -47,6 +48,7 @@ export interface DownloadTask {
   requestedConnections?: number | null;
   speedLimitBps?: number | null;
   sha256Expected?: string | null;
+  requestHeaders?: Record<string, string> | null;
   segments: SegmentProgress[];
   etag?: string | null;
   lastModified?: string | null;
@@ -61,6 +63,39 @@ export interface AddDownloadRequest {
   connections: number;
   speedLimitBps?: number | null;
   sha256Expected?: string;
+  requestHeaders?: Record<string, string> | null;
+}
+
+export interface BrowserDownloadPayload {
+  url: string;
+  filename?: string | null;
+  saveDir?: string | null;
+  connections?: number | null;
+  requestHeaders?: Record<string, string> | null;
+}
+
+export interface BrowserLinkItem {
+  url: string;
+  filename?: string | null;
+  text?: string | null;
+}
+
+export interface BrowserBatchPayload {
+  pageUrl?: string | null;
+  referrer?: string | null;
+  userAgent?: string | null;
+  cookie?: string | null;
+  headers?: Record<string, string> | null;
+  links: BrowserLinkItem[];
+}
+
+export interface BrowserHostStatus {
+  registeredChrome: boolean;
+  registeredEdge: boolean;
+  manifestPath: string;
+  hostPath: string;
+  hostExists: boolean;
+  allowedOrigin?: string | null;
 }
 
 export interface AppSettings {

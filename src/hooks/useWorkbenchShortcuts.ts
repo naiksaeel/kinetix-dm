@@ -33,11 +33,13 @@ export interface UseWorkbenchShortcutsOptions {
   showSettingsModal: boolean;
   pendingRemoveTask: DownloadTask | null;
   hasCompletedModal: boolean;
+  hasBatchModal?: boolean;
   onOpenAddModal: () => void;
   onCloseAddModal: () => void;
   onCloseSettingsModal: () => void;
   onCloseRemoveModal: () => void;
   onCloseCompletedModal: () => void;
+  onCloseBatchModal?: () => void;
   onRequestRemove: (task: DownloadTask) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -66,7 +68,8 @@ export function useWorkbenchShortcuts(options: UseWorkbenchShortcutsOptions): vo
         current.showAddModal ||
         current.showSettingsModal ||
         current.pendingRemoveTask !== null ||
-        current.hasCompletedModal;
+        current.hasCompletedModal ||
+        Boolean(current.hasBatchModal);
       const isMenuOpen = document.querySelector(OPEN_MENU_SELECTOR) !== null;
 
       const action = resolveWorkbenchShortcut(event, {
@@ -87,6 +90,8 @@ export function useWorkbenchShortcuts(options: UseWorkbenchShortcutsOptions): vo
         case WORKBENCH_SHORTCUT_ACTION.CLOSE_MODAL:
           if (current.pendingRemoveTask !== null) {
             current.onCloseRemoveModal();
+          } else if (current.hasBatchModal) {
+            current.onCloseBatchModal?.();
           } else if (current.hasCompletedModal) {
             current.onCloseCompletedModal();
           } else if (current.showSettingsModal) {

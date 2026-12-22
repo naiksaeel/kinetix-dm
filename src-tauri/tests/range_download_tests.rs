@@ -315,6 +315,7 @@ async fn multi_connection_range_download_reconstructs_exact_payload() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -373,6 +374,7 @@ async fn single_stream_fallback_downloads_when_ranges_unsupported() {
             connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -420,6 +422,7 @@ async fn pause_and_resume_across_simulated_restart_via_sqlite() {
                 connections: Some(4),
                 speed_limit_bps: None,
                 sha256_expected: None,
+                request_headers: None,
             },
         )
         .await
@@ -483,6 +486,7 @@ async fn etag_mismatch_on_resume_restarts_cleanly_with_new_payload() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -549,6 +553,7 @@ async fn handles_429_retry_after_and_clean_remove_with_file_delete() {
             connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -595,6 +600,7 @@ async fn active_removal_waits_for_worker_shutdown_and_deletes_part_file() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -643,6 +649,7 @@ async fn active_removal_without_file_delete_waits_for_worker_shutdown() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -714,6 +721,7 @@ async fn rejects_206_with_mismatched_content_range_instead_of_corrupting() {
             connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -754,6 +762,7 @@ async fn empty_ranged_file_completes_without_range_416() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -802,6 +811,7 @@ async fn rapid_pause_then_resume_does_not_overwrite_with_stale_paused_status() {
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -872,6 +882,7 @@ async fn queue_enforces_max_concurrent_and_promotes_pending_automatically() {
         connections: Some(1),
         speed_limit_bps: None,
         sha256_expected: None,
+        request_headers: None,
     };
 
     let q1 = create_and_enqueue_download(None, Arc::clone(&state), make_req("q1.bin"))
@@ -967,6 +978,7 @@ async fn rate_limiter_enforces_global_and_per_download_caps_and_persists_limit()
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -1006,6 +1018,7 @@ async fn rate_limiter_enforces_global_and_per_download_caps_and_persists_limit()
             connections: Some(4),
             speed_limit_bps: Some(256 * 1024),
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -1064,6 +1077,7 @@ async fn work_stealing_splits_slow_segment_and_reconstructs_exact_payload() {
             connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -1129,6 +1143,7 @@ async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() 
             connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: Some(expected_hash.to_ascii_uppercase()),
+            request_headers: None,
         },
     )
     .await
@@ -1156,6 +1171,7 @@ async fn sha256_verifier_accepts_matching_hash_and_blocks_mismatched_finalize() 
             connections: Some(2),
             speed_limit_bps: None,
             sha256_expected: Some("0".repeat(64)),
+            request_headers: None,
         },
     )
     .await
@@ -1223,6 +1239,7 @@ async fn two_concurrent_downloads_from_same_host_share_budget_and_progress_toget
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await
@@ -1244,6 +1261,7 @@ async fn two_concurrent_downloads_from_same_host_share_budget_and_progress_toget
             connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
         },
     )
     .await

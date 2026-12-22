@@ -7,6 +7,7 @@ import { ErrorBanner } from "@/components/layout/ErrorBanner";
 import { StatusBar } from "@/components/layout/StatusBar";
 import { TitleToolbar } from "@/components/layout/TitleToolbar";
 import { AddDownloadModal } from "@/components/modals/AddDownloadModal";
+import { BatchGrabberModal } from "@/components/modals/BatchGrabberModal";
 import { DownloadCompleteModal } from "@/components/modals/DownloadCompleteModal";
 import { RemoveDownloadModal } from "@/components/modals/RemoveDownloadModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
@@ -34,10 +35,15 @@ export function App() {
     completedQueue,
     clipboardUrl,
     clearClipboardUrl,
+    browserDownloadQueue,
+    shiftBrowserDownload,
+    batchPayload,
+    clearBatchPayload,
     actionError,
     dismissError,
     shiftCompleted,
     addDownload,
+    addBatchDownloads,
     pauseById,
     resumeById,
     openFolder,
@@ -74,11 +80,22 @@ export function App() {
     selectedTask !== null && PAUSABLE_STATUSES.has(selectedTask.status);
   const canResumeSelected =
     selectedTask !== null && RESUMABLE_STATUSES.has(selectedTask.status);
+  const activeBrowserPrompt = browserDownloadQueue[0] ?? null;
   const hasOtherModalOpen =
-    showSettingsModal || pendingRemoveTask !== null || completedQueue.length > 0;
-  const isAddModalOpen = showAddModal || (clipboardUrl !== null && !hasOtherModalOpen);
+    showSettingsModal ||
+    pendingRemoveTask !== null ||
+    completedQueue.length > 0 ||
+    batchPayload !== null;
+  const isAddModalOpen =
+    showAddModal ||
+    activeBrowserPrompt !== null ||
+    (clipboardUrl !== null && !hasOtherModalOpen);
 
   function closeAddModal() {
+    if (activeBrowserPrompt !== null) {
+      shiftBrowserDownload();
+      return;
+    }
     setShowAddModal(false);
     clearClipboardUrl();
   }
@@ -89,11 +106,13 @@ export function App() {
     showSettingsModal,
     pendingRemoveTask,
     hasCompletedModal: completedQueue.length > 0,
+    hasBatchModal: batchPayload !== null,
     onOpenAddModal: () => setShowAddModal(true),
     onCloseAddModal: closeAddModal,
     onCloseSettingsModal: () => setShowSettingsModal(false),
     onCloseRemoveModal: () => setPendingRemoveId(null),
     onCloseCompletedModal: shiftCompleted,
+    onCloseBatchModal: clearBatchPayload,
     onRequestRemove: (task) => setPendingRemoveId(task.id),
     onPause: (id) => void pauseById(id),
     onResume: (id) => void resumeById(id),
@@ -170,7 +189,14 @@ export function App() {
 
       <AddDownloadModal
         open={isAddModalOpen}
-        initialUrl={showAddModal ? null : clipboardUrl}
+        initialUrl={
+          activeBrowserPrompt?.url ?? (showAddModal ? null : clipboardUrl)
+        }
+        initialFilename={activeBrowserPrompt?.filename ?? null}
+        initialSaveDir={activeBrowserPrompt?.saveDir ?? null}
+        initialConnections={activeBrowserPrompt?.connections ?? null}
+        initialHeaders={activeBrowserPrompt?.requestHeaders ?? null}
+        isBrowserPrompt={activeBrowserPrompt !== null}
         defaultConnections={settings.defaultConnections}
         defaultSaveDir={settings.defaultSaveDir}
         onClose={closeAddModal}
@@ -193,6 +219,14 @@ export function App() {
         task={pendingRemoveTask}
         onClose={() => setPendingRemoveId(null)}
         onConfirm={handleRemoveDownload}
+      />
+
+      <BatchGrabberModal
+        payload={batchPayload}
+        defaultSaveDir={settings.defaultSaveDir}
+        defaultConnections={settings.defaultConnections}
+        onClose={clearBatchPayload}
+        onSubmitBatch={addBatchDownloads}
       />
     </TooltipProvider>
   );

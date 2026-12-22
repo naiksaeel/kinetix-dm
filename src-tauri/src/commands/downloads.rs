@@ -6,8 +6,8 @@ use url::Url;
 
 use crate::engine::checksum::normalize_sha256;
 use crate::engine::{
-    build_segments, emit_task, enqueue_download_task, part_file_path, probe_url,
-    sanitize_filename, split_filename_stem_ext,
+    build_segments, emit_task, enqueue_download_task, part_file_path, probe_url_with_headers,
+    sanitize_filename, sanitize_request_headers, split_filename_stem_ext,
 };
 use crate::models::{AddDownloadRequest, AppState, DownloadStatus, DownloadTask, FileCategory};
 
@@ -93,7 +93,15 @@ pub async fn create_and_enqueue_download(
         .unwrap_or(settings.default_connections)
         .clamp(1, 16);
 
-    let probe = probe_url(&state.client, parsed.as_str()).await?;
+    let mut request_headers = sanitize_request_headers(request.request_headers.as_ref());
+    let probe =
+        probe_url_with_headers(&state.client, parsed.as_str(), request_headers.as_ref()).await?;
+    if let Some(referer) = probe.suggested_referer.as_deref() {
+        let headers = request_headers.get_or_insert_with(Default::default);
+        headers
+            .entry("referer".to_string())
+            .or_insert_with(|| referer.to_string());
+    }
     let base_filename = resolve_download_filename(
         parsed.as_str(),
         request.filename.as_deref(),
@@ -114,6 +122,7 @@ pub async fn create_and_enqueue_download(
         let task = DownloadTask {
             id: id.clone(),
             url: parsed.to_string(),
+            final_url: probe.final_url,
             filename: filename.clone(),
             save_dir,
             category: FileCategory::from_filename(&filename),
@@ -127,6 +136,7 @@ pub async fn create_and_enqueue_download(
             requested_connections: Some(requested_conns),
             speed_limit_bps: request.speed_limit_bps.filter(|&bps| bps > 0),
             sha256_expected,
+            request_headers,
             segments,
             etag: probe.etag,
             last_modified: probe.last_modified,
@@ -138,9 +148,18 @@ pub async fn create_and_enqueue_download(
         (task, run_id)
     };
 
-    state.db.upsert_task_async(task.clone()).await?;
+    if let Err(err) = state.db.upsert_task_async(task.clone()).await {
+        rollback_unpersisted_task(&state, &id).await;
+        return Err(err);
+    }
     enqueue_download_task(app, state, id, run_id).await;
     Ok(task)
+}
+
+async fn rollback_unpersisted_task(state: &AppState, id: &str) {
+    state.clear_run_id(id);
+    let mut tasks = state.tasks.write().await;
+    tasks.retain(|t| t.id != id);
 }
 
 #[tauri::command]
@@ -504,6 +523,7 @@ mod tests {
         let existing = vec![DownloadTask {
             id: "dl-1".to_string(),
             url: "https://example.com/archive.zip".to_string(),
+            final_url: None,
             filename: "archive.zip".to_string(),
             save_dir: "nonexistent_test_dir_kinetix".to_string(),
             category: FileCategory::Compressed,
@@ -517,6 +537,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -535,6 +556,7 @@ mod tests {
         let mut tasks = vec![DownloadTask {
             id: "dl-1".to_string(),
             url: "https://example.com/archive.zip".to_string(),
+            final_url: None,
             filename: "archive.zip".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -548,6 +570,7 @@ mod tests {
             requested_connections: Some(8),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -566,6 +589,7 @@ mod tests {
         let mut task = DownloadTask {
             id: "dl-rm".to_string(),
             url: "https://example.com/archive.zip".to_string(),
+            final_url: None,
             filename: "archive.zip".to_string(),
             save_dir: "Downloads".to_string(),
             category: FileCategory::Compressed,
@@ -579,6 +603,7 @@ mod tests {
             requested_connections: Some(4),
             speed_limit_bps: None,
             sha256_expected: None,
+            request_headers: None,
             segments: vec![],
             etag: None,
             last_modified: None,
@@ -620,6 +645,7 @@ mod tests {
             let make = |id: &str, status: DownloadStatus| DownloadTask {
                 id: id.to_string(),
                 url: "https://example.com/file.bin".to_string(),
+                final_url: None,
                 filename: format!("{id}.bin"),
                 save_dir: "Downloads".to_string(),
                 category: FileCategory::Compressed,
@@ -633,6 +659,7 @@ mod tests {
                 requested_connections: Some(1),
                 speed_limit_bps: None,
                 sha256_expected: None,
+                request_headers: None,
                 segments: vec![],
                 etag: None,
                 last_modified: None,
@@ -674,5 +701,42 @@ mod tests {
         assert!(resolve_child_file_path(base, "sub/file.zip").is_err());
         assert!(resolve_child_file_path(base, "C:\\Windows\\System32\\cmd.exe").is_err());
         assert!(resolve_child_file_path(base, "/etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn rollback_unpersisted_task_removes_task_and_clears_run_id() {
+        let state = crate::models::AppState::new();
+        let run_id = state.claim_run_id("dl-orphan");
+        {
+            let mut tasks = state.tasks.write().await;
+            tasks.push(DownloadTask {
+                id: "dl-orphan".to_string(),
+                url: "https://example.com/a.bin".to_string(),
+                final_url: None,
+                filename: "a.bin".to_string(),
+                save_dir: "Downloads".to_string(),
+                category: FileCategory::Documents,
+                total_bytes: None,
+                downloaded_bytes: 0,
+                speed_bps: 0.0,
+                eta_seconds: None,
+                status: DownloadStatus::Queued,
+                supports_ranges: false,
+                connections: 1,
+                requested_connections: Some(1),
+                speed_limit_bps: None,
+                sha256_expected: None,
+                request_headers: None,
+                segments: vec![],
+                etag: None,
+                last_modified: None,
+                error_message: None,
+                created_at: "0".to_string(),
+            });
+        }
+
+        super::rollback_unpersisted_task(&state, "dl-orphan").await;
+        assert!(state.tasks.read().await.is_empty());
+        assert!(!state.is_current_run("dl-orphan", run_id));
     }
 }
